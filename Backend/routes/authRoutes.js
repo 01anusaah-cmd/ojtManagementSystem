@@ -6,6 +6,7 @@ const {
 } = require("../controllers/authControllers");
 
 const User = require("../models/User");
+const Student = require("../models/Student");
 const protect = require("../middleware/authMiddleware");
 const authorizeRoles = require("../middleware/roleMiddleware");
 
@@ -27,7 +28,23 @@ router.get("/me", protect, async (req, res) => {
             });
         }
 
-        res.json(user);
+        const student = user.role === "student"
+            ? await Student.findOne({ user: user._id })
+                .select("studentId program className rollNo phone")
+            : null;
+        const userResponse = user.toObject();
+
+        if (student) {
+            userResponse.studentProfile = {
+                studentId: student.studentId,
+                program: student.program,
+                className: student.className,
+                rollNo: student.rollNo,
+                phone: student.phone
+            };
+        }
+
+        res.json(userResponse);
 
     } catch (error) {
         res.status(500).json({

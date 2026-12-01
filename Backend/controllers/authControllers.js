@@ -1,22 +1,27 @@
 const User = require("../models/User");
+const Student = require("../models/Student");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 
-const formatUser = (user) => ({
-    id: user._id,
-    name: user.name,
-    email: user.email,
-    role: user.role,
-    studentProfile: user.studentProfile
-        ? {
-            studentId: user.studentProfile.studentId,
-            program: user.studentProfile.program,
-            className: user.studentProfile.className,
-            rollNo: user.studentProfile.rollNo,
-            phone: user.studentProfile.phone
-        }
-        : undefined
-});
+const formatUser = (user, studentProfile) => {
+    const profile = studentProfile || user.studentProfile;
+
+    return {
+        id: user._id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        studentProfile: profile
+            ? {
+                studentId: profile.studentId,
+                program: profile.program,
+                className: profile.className,
+                rollNo: profile.rollNo,
+                phone: profile.phone
+            }
+            : undefined
+    };
+};
 
 // REGISTER STUDENT
 const register = async (req, res) => {
@@ -119,11 +124,16 @@ const register = async (req, res) => {
             });
         }
 
-        const existingStudentId = await User.findOne({
-            "studentProfile.studentId": normalizedStudentId
-        }).select("_id");
+        const [existingStudentProfile, existingStudentId] = await Promise.all([
+            User.findOne({
+                "studentProfile.studentId": normalizedStudentId
+            }).select("_id"),
+            Student.findOne({
+                studentId: normalizedStudentId
+            }).select("_id")
+        ]);
 
-        if (existingStudentId) {
+        if (existingStudentProfile || existingStudentId) {
             return res.status(409).json({
                 message: "Student ID already registered."
             });
@@ -135,26 +145,44 @@ const register = async (req, res) => {
             name: normalizedName,
             email: normalizedEmail,
             password: hashedPassword,
-            role: "student",
-            studentProfile: {
+            role: "student"
+        });
+        let student;
+
+        try {
+            student = await Student.create({
+                user: user._id,
                 studentId: normalizedStudentId,
                 program: normalizedProgram,
                 className: normalizedClassName || undefined,
                 rollNo: normalizedRollNo,
                 phone: normalizedPhone || undefined
+            });
+        } catch (profileError) {
+            try {
+                await User.deleteOne({ _id: user._id });
+            } catch (rollbackError) {
+                return res.status(500).json({
+                    message: "Registration could not be completed. An administrator should verify the account before retrying."
+                });
             }
-        });
+
+            throw profileError;
+        }
 
         res.status(201).json({
             message: "Student registered successfully!",
-            user: formatUser(user)
+            user: formatUser(user, student)
         });
 
     } catch (error) {
         if (error.code === 11000) {
             const duplicateFields = error.keyPattern || {};
 
-            if (duplicateFields["studentProfile.studentId"]) {
+            if (
+                duplicateFields["studentProfile.studentId"] ||
+                duplicateFields.studentId
+            ) {
                 return res.status(409).json({
                     message: "Student ID already registered."
                 });
@@ -168,8 +196,7 @@ const register = async (req, res) => {
         }
 
         res.status(500).json({
-            message: "Registration failed.",
-            error: error.message
+            message: "Registration failed."
         });
     }
 };
@@ -212,6 +239,24 @@ const login = async (req, res) => {
             });
         }
 
+        if (user.isActive === false) {
+            return res.status(403).json({
+                message: "This account has been disabled. Contact an administrator."
+            });
+        }
+
+        let student;
+        if (user.role === "student") {
+            student = await Student.findOne({ user: user._id })
+                .select("studentId program className rollNo phone isActive");
+
+            if (student && student.isActive === false) {
+                return res.status(403).json({
+                    message: "This account has been disabled. Contact an administrator."
+                });
+            }
+        }
+
         // Create JWT token
         const token = jwt.sign(
             {
@@ -228,13 +273,12 @@ const login = async (req, res) => {
         res.status(200).json({
             message: "Login successful!",
             token,
-            user: formatUser(user)
+            user: formatUser(user, student)
         });
 
     } catch (error) {
         res.status(500).json({
-            message: "Login failed.",
-            error: error.message
+            message: "Login failed."
         });
     }
 };

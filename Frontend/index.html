@@ -25,47 +25,18 @@ let teacherCharts = [];
 let studentCharts = [];
 let teacherClockTimer = null;
 let studentClockTimer = null;
+let attendanceByUser = {};
  
-/* ---------------- Seed data ---------------- */
+/* ---------------- Initial empty state ---------------- */
 function seedState(){
-  const now = Date.now();
   return {
-    users: [
-      { id:"u_admin", username:"admin", password:"admin123", role:"coordinator",
-        fullName:"Admin", email:"grace.manalo@college.edu", active:true, createdAt: now },
-      { id:"u_student1", username:"jdelacruz", password:"student123", role:"student",
-        fullName:"Juan Dela Cruz", email:"juan.delacruz@student.edu", active:true,
-        program:"BS Information Technology", studentId:"2023-00412", createdAt: now }
-    ],
+    users: [],
     settings:{
-      requiredHours: 486,
-      deadlines:{ requirements:"2026-09-15", dtrSubmission:"Weekly, every Friday" },
-      templates:[
-        { id:"t1", name:"Endorsement Letter", description:"Signed by department chair, addressed to host company." },
-        { id:"t2", name:"Parent / Guardian Consent", description:"Required for trainees under 18." },
-        { id:"t3", name:"Medical Certificate", description:"Fit-to-work certificate, issued within 30 days." },
-        { id:"t4", name:"Memorandum of Agreement", description:"Tripartite MOA between school, student, and company." },
-        { id:"t5", name:"Resume / CV", description:"Updated resume for the host company's records." }
-      ]
+      requiredHours: 0,
+      deadlines:{ requirements:"", dtrSubmission:"" },
+      templates:[]
     },
-    studentData:{
-      "u_student1":{
-        company:{ name:"Northfield Software Solutions", address:"4th Flr, Meridian Tower, Bagmati", supervisor:"Engr. Liza Ramos", contact:"+977-1-4XXXXXX", assignedAt: now },
-        requirementSubmissions:[
-          { id:"rs1", templateId:"t1", fileName:"endorsement_letter_jdelacruz.pdf", note:"Signed by Dr. Santos.", status:"approved", submittedAt: now, reviewedAt: now, remarks:"Complete." },
-          { id:"rs2", templateId:"t5", fileName:"resume_jdelacruz_v2.pdf", note:"", status:"pending", submittedAt: now }
-        ],
-        dtr:[
-          { id:"d1", date:"2026-08-18", timeIn:"08:00", timeOut:"17:00", task:"Environment setup and onboarding orientation.", status:"approved", remarks:"" },
-          { id:"d2", date:"2026-08-19", timeIn:"08:05", timeOut:"17:10", task:"Assisted in QA testing for billing module.", status:"approved", remarks:"" },
-          { id:"d3", date:"2026-08-20", timeIn:"08:00", timeOut:"16:30", task:"Attended sprint planning; drafted test cases.", status:"pending", remarks:"" }
-        ],
-        evaluations:[
-          { id:"e1", date:"2026-08-15", by:"Engr. Liza Ramos", rating:4, comments:"Juan shows strong initiative and picks up new tools quickly. Continue improving documentation habits.",
-            competencies:{ "Technical Skill":80, "Punctuality":90, "Communication":75, "Initiative":85 } }
-        ]
-      }
-    }
+    studentData:{}
   };
 }
  
@@ -109,47 +80,264 @@ function toast(msg, isErr=false){
 function currentUser(){ return state.users.find(u => u.id === session?.userId) || null; }
 function studentRecord(userId){
   if(!state.studentData[userId]){
-    state.studentData[userId] = { company:null, requirementSubmissions:[], dtr:[], evaluations:[] };
+    state.studentData[userId] = { company:null, requirementSubmissions:[], evaluations:[] };
   }
   return state.studentData[userId];
 }
 function totalApprovedHours(userId){
-  const rec = studentRecord(userId);
-  return Math.round(rec.dtr.filter(d=>d.status==="approved").reduce((s,d)=> s + hoursBetween(d.timeIn,d.timeOut), 0) * 100) / 100;
+  return Math.round(attendanceForUser(userId).filter(d=>d.status==="approved").reduce((s,d)=> s + hoursBetween(d.timeIn,d.timeOut), 0) * 100) / 100;
 }
+function attendanceForUser(userId){ return attendanceByUser[userId] || []; }
+function allAttendance(){ return Object.values(attendanceByUser).flat(); }
 function closeModal(){ activeModal = null; render(); }
 function openModal(fn){ activeModal = fn; render(); }
- 
-/* ---------------- Auth actions ---------------- */
-function doLogin(username, password, role){
-  const loginName = username.trim().toLowerCase();
-  const u = state.users.find(u => u.fullName.toLowerCase() === loginName || u.username.toLowerCase() === loginName);
-  if(!u) return "No account found with that name.";
-  if((role === "teacher" && u.role !== "coordinator") || (role === "student" && u.role !== "student"))
-    return `This account is not registered as a ${role}.`;
-  if(!u.active) return "This account has been deactivated. Contact the coordinator's office.";
-  if(u.password !== password) return "Incorrect password.";
-  session = { userId: u.id };
-  currentTab = u.role === "coordinator" ? "admin-dashboard" : "dashboard";
-  return null;
+
+/* ---------------- Backend API ---------------- */
+
+const API_URL = "http://localhost:3000/api";
+
+async function apiRequest(path, { method = "GET", body } = {}) {
+    const token = sessionStorage.getItem("token");
+    const headers = { "Content-Type": "application/json" };
+
+    if (token) {
+        headers.Authorization = `Bearer ${token}`;
+    }
+
+    const response = await fetch(`${API_URL}${path}`, {
+        method,
+        headers,
+        ...(body === undefined ? {} : { body: JSON.stringify(body) })
+    });
+    const data = await response.json();
+
+    if (!response.ok) {
+        throw new Error(data.message || `Request failed (${response.status}).`);
+    }
+
+    return data;
 }
-function doRegister(data){
-  if(state.users.some(u => u.username.toLowerCase() === data.username.toLowerCase()))
-    return "That username is already taken.";
-  if(state.users.some(u => u.email.toLowerCase() === data.email.toLowerCase()))
-    return "An account already uses that email.";
-  const id = uid("u");
-  state.users.push({
-    id, username:data.username, password:data.password, role:data.role || "student",
-    fullName:data.fullName, email:data.email, program:data.program, studentId:data.studentId,
-    active:true, createdAt: Date.now()
-  });
-  studentRecord(id);
-  session = { userId:id };
-  currentTab = "dashboard";
-  return null;
+
+function mapStudentProfile(profile) {
+    const account = profile.user && typeof profile.user === "object"
+        ? profile.user
+        : {};
+    const linkedUserId = account._id || profile.user || profile._id;
+
+    return {
+        id: String(linkedUserId),
+        profileId: String(profile._id),
+        username: profile.email || account.email || "",
+        fullName: profile.name || account.name || "Student",
+        email: profile.email || account.email || "",
+        role: "student",
+        studentId: profile.studentId || "",
+        program: profile.program || "",
+        className: profile.className || "",
+        rollNo: profile.rollNo || "",
+        phone: profile.phone || "",
+        active: account.isActive !== false && profile.isActive !== false
+    };
 }
-function doLogout(){ session=null; currentTab=null; render(); }
+
+function mapAttendanceRecord(record) {
+    return {
+        id: String(record._id || record.id),
+        date: record.date,
+        timeIn: record.timeIn,
+        timeOut: record.timeOut,
+        task: record.task,
+        status: record.status,
+        remarks: record.remarks || "",
+        reviewedAt: record.reviewedAt || null
+    };
+}
+
+async function loadAttendanceData(user) {
+    attendanceByUser = {};
+
+    if (user.role === "student") {
+        const records = await apiRequest("/attendance/me");
+        attendanceByUser[user.id] = records.map(mapAttendanceRecord);
+        return;
+    }
+
+    const teacher = currentUser() || user;
+    state.users = [teacher];
+    const [profiles, records] = await Promise.all([
+        apiRequest("/students"),
+        apiRequest("/attendance")
+    ]);
+    const students = profiles.map(mapStudentProfile);
+
+    state.users = [teacher, ...students.filter(student => student.id !== teacher.id)];
+    students.forEach(student => {
+        attendanceByUser[student.id] = [];
+    });
+
+    records.forEach(record => {
+        const linkedUser = record.student?.user;
+        const studentUserId = typeof linkedUser === "object"
+            ? linkedUser?._id
+            : linkedUser;
+        if (!studentUserId) return;
+
+        const id = String(studentUserId);
+        if (!attendanceByUser[id]) attendanceByUser[id] = [];
+        attendanceByUser[id].push(mapAttendanceRecord(record));
+    });
+}
+
+async function loginUser(email, password) {
+    const response = await fetch(`${API_URL}/auth/login`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ email, password })
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+        throw new Error(data.message || "Login failed.");
+    }
+
+    if (!data.token || !data.user) {
+        throw new Error("Login response did not include a token and user.");
+    }
+
+    sessionStorage.setItem("token", data.token);
+    sessionStorage.setItem("user", JSON.stringify(data.user));
+
+    return data;
+}
+
+async function registerUser(formData) {
+    const response = await fetch(`${API_URL}/auth/register`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+            name: formData.fullName.trim(),
+            email: formData.email.trim(),
+            password: formData.password,
+            studentId: formData.studentId.trim(),
+            program: formData.program.trim(),
+            className: formData.className.trim() || undefined,
+            rollNo: formData.rollNo ? Number(formData.rollNo) : undefined,
+            phone: formData.phone.trim() || undefined
+        })
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+        throw new Error(data.message || "Registration failed.");
+    }
+
+    return data;
+}
+
+async function getCurrentUser() {
+    const token = sessionStorage.getItem("token");
+
+    if (!token) {
+        throw new Error("No login token found. Please log in.");
+    }
+
+    const response = await fetch(`${API_URL}/auth/me`, {
+        method: "GET",
+        headers: {
+            "Authorization": `Bearer ${token}`
+        }
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+        throw new Error(data.message || "Failed to get user information.");
+    }
+
+    return data;
+}
+
+function setAuthenticatedUser(apiUser) {
+  const role = apiUser.role === "teacher"
+    ? "coordinator"
+    : apiUser.role === "student"
+      ? "student"
+      : null;
+
+  if (!role || !apiUser.name || !apiUser.email || !(apiUser.id || apiUser._id)) {
+    throw new Error("The backend returned incomplete user information.");
+  }
+
+  const profile = apiUser.studentProfile || {};
+  const appUser = {
+    id: String(apiUser.id || apiUser._id),
+    username: apiUser.email,
+    fullName: apiUser.name,
+    email: apiUser.email,
+    role,
+    studentId: profile.studentId || "",
+    program: profile.program || "",
+    className: profile.className || "",
+    rollNo: profile.rollNo || "",
+    phone: profile.phone || "",
+    active: true
+  };
+  state.users = [appUser];
+
+  if (role === "student") {
+    studentRecord(appUser.id);
+  }
+
+  session = { userId: appUser.id };
+  currentTab = role === "coordinator" ? "admin-dashboard" : "dashboard";
+
+  return appUser;
+}
+
+async function restoreSession() {
+  const token = sessionStorage.getItem("token");
+  const storedUser = sessionStorage.getItem("user");
+
+  if (!token || !storedUser) {
+    sessionStorage.removeItem("token");
+    sessionStorage.removeItem("user");
+    return false;
+  }
+
+  try {
+    setAuthenticatedUser(JSON.parse(storedUser));
+    const user = setAuthenticatedUser(await getCurrentUser());
+    try {
+      await loadAttendanceData(user);
+    } catch (error) {
+      attendanceByUser = {};
+      toast(`Attendance data could not be loaded: ${error.message}`, true);
+    }
+    return true;
+  } catch (error) {
+    sessionStorage.removeItem("token");
+    sessionStorage.removeItem("user");
+    session = null;
+    attendanceByUser = {};
+    authError = "Your saved session could not be verified. Please sign in again.";
+    return false;
+  }
+}
+
+function doLogout() {
+  sessionStorage.removeItem("token");
+  sessionStorage.removeItem("user");
+  session = null;
+  currentTab = null;
+  attendanceByUser = {};
+  render();
+}
  
 /* =========================================================
    RENDER: ROOT ROUTER
@@ -212,12 +400,10 @@ function renderAuth(){
 function renderLoginForm(){
   return `
   <form id="loginForm">
-    <div class="field"><label>${authRole==='teacher'?'Teacher username':'Student username'}</label><input name="username" autocomplete="username" placeholder="${authRole==='teacher'?'Enter teacher username':'Enter student username'}" required></div>
+    <div class="field"><label>${authRole==='teacher'?'Teacher email':'Student email'}</label><input name="email" autocomplete="email" placeholder="${authRole==='teacher'?'Enter teacher email':'Enter student email'}" required></div>
     <div class="field"><label>Password</label><input name="password" type="password" autocomplete="current-password" placeholder="Enter password" required></div>
     <button class="btn gold" type="submit" style="width:100%; padding:12px; margin-top:6px;">Sign in</button>
-    ${authRole==='teacher'
-      ? '<p class="hint">Demo teacher: <b class="mono">admin / admin123</b></p>'
-      : '<p class="hint">Demo student: <b class="mono">student / student123</b></p>'}
+    <p class="hint">Sign in with your registered account.</p>
     <button class="text-link" type="button" data-switch-auth="register">Register as a student</button>
   </form>`;
 }
@@ -225,18 +411,20 @@ function renderRegisterForm(){
   return `
   <form id="registerForm">
     <input type="hidden" name="role" value="student">
-    <div class="field"><label>Full Name</label><input name="fullName" placeholder="Juan Dela Cruz" required></div>
+    <div class="field"><label>Full Name</label><input name="fullName" placeholder="Enter full name" required></div>
     <div class="field-row">
-      <div class="field"><label>Student ID</label><input name="studentId" placeholder="2026-00123" required></div>
-      <div class="field"><label>Program</label><input name="program" placeholder="BS Information Technology" required></div>
+      <div class="field"><label>Student ID</label><input name="studentId" maxlength="50" placeholder="2026-00123" required></div>
+      <div class="field"><label>Program</label><input name="program" maxlength="100" placeholder="BS Information Technology" required></div>
     </div>
     <div class="field"><label>Email</label><input name="email" type="email" placeholder="you@student.edu" required></div>
     <div class="field-row">
-      <div class="field"><label>Username</label><input name="username" placeholder="Choose a username" required></div>
-      <div class="field"><label>Password</label><input name="password" type="password" placeholder="Min. 6 characters" minlength="6" required></div>
+      <div class="field"><label>Class (optional)</label><input name="className" maxlength="100" placeholder="e.g. BSIT 4A"></div>
+      <div class="field"><label>Roll Number (optional)</label><input name="rollNo" type="number" min="1" step="1" placeholder="e.g. 123"></div>
     </div>
+    <div class="field"><label>Phone (optional)</label><input name="phone" type="tel" maxlength="32" placeholder="Phone number"></div>
+    <div class="field"><label>Password</label><input name="password" type="password" placeholder="Min. 8 characters" minlength="8" required></div>
     <button class="btn gold" type="submit" style="width:100%; padding:11px; margin-top:6px;">Create student account →</button>
-    <p class="hint">Your account will be reviewed by the OJT Coordinator once you submit your first requirement.</p>
+    <p class="hint">Use the email and password you register with to sign in.</p>
     <button class="text-link" type="button" data-switch-auth="login">Back to sign in</button>
   </form>`;
 }
@@ -248,20 +436,45 @@ function bindAuthEvents(){
   }));
   $$('[data-switch-auth]').forEach(link => link.addEventListener("click", ()=>{ authMode = link.dataset.switchAuth; authError=""; render(); }));
   const lf = $("#loginForm");
-  if(lf) lf.addEventListener("submit", e=>{
+  if(lf) lf.addEventListener("submit", async e=>{
     e.preventDefault();
     const fd = new FormData(lf);
-    const err = doLogin(fd.get("username"), fd.get("password"), authRole);
-    if(err){ authError = err; render(); } else { authError=""; render(); toast(`Welcome back, ${currentUser().fullName.split(" ")[0]}.`); }
+    try {
+      const data = await loginUser(fd.get("email").trim(), fd.get("password"));
+      const user = setAuthenticatedUser(data.user);
+      authRole = user.role === "coordinator" ? "teacher" : "student";
+      authError = "";
+      try {
+        await loadAttendanceData(user);
+      } catch (error) {
+        attendanceByUser = {};
+        toast(`Attendance data could not be loaded: ${error.message}`, true);
+      }
+      render();
+      toast(`Welcome back, ${user.fullName.split(" ")[0]}.`);
+    } catch (error) {
+      sessionStorage.removeItem("token");
+      sessionStorage.removeItem("user");
+      authError = error.message || "Login failed.";
+      render();
+    }
   });
   const rf = $("#registerForm");
   if(rf) rf.addEventListener("submit", async e=>{
     e.preventDefault();
     const fd = new FormData(rf);
     const data = Object.fromEntries(fd.entries());
-    const err = doRegister(data);
-    if(err){ authError = err; render(); }
-    else { authError=""; await saveState(); render(); toast("Trainee account created. Welcome!"); }
+    try {
+      await registerUser(data);
+      authMode = "login";
+      authRole = "student";
+      authError = "";
+      render();
+      toast("Student account created. Please sign in.");
+    } catch (error) {
+      authError = error.message || "Registration failed.";
+      render();
+    }
   });
 }
  
@@ -278,7 +491,7 @@ function navConfig(role){
         {id:"admin-attendance", label:"Attendance", icon:"calendar-check", badge: pendingDtrCount()},
         {id:"admin-daily-activities", label:"Daily Activities", icon:"clipboard-list"},
         {id:"admin-reports", label:"Reports", icon:"chart-no-axes-combined"},
-        {id:"admin-messages", label:"Messages", icon:"message-square", badge:2},
+        {id:"admin-messages", label:"Messages", icon:"message-square"},
         {id:"admin-profile", label:"Profile", icon:"user-round"},
         {id:"admin-settings", label:"Settings", icon:"settings"}
       ] }
@@ -293,12 +506,12 @@ function navConfig(role){
       {id:"dtr", label:"Daily Activities", icon:"clipboard-list"},
       {id:"requirements", label:"Requirements", icon:"folder-check"},
       {id:"feedback", label:"Evaluation", icon:"award"},
-      {id:"student-messages", label:"Messages", icon:"message-square", badge:1}
+      {id:"student-messages", label:"Messages", icon:"message-square"}
     ] }
   ];
 }
 function pendingDtrCount(){
-  let n=0; Object.values(state.studentData).forEach(sd => n += sd.dtr.filter(d=>d.status==="pending").length); return n;
+  return allAttendance().filter(d=>d.status==="pending").length;
 }
 function pendingReqCount(){
   let n=0; Object.values(state.studentData).forEach(sd => n += sd.requirementSubmissions.filter(r=>r.status==="pending").length); return n;
@@ -365,10 +578,6 @@ function bindShellEvents(user){
       $(".teacher-shell")?.classList.toggle("mobile-menu-open");
     });
     initTeacherDashboard();
-    const sendMessage = $("#demoSendMessage");
-    if(sendMessage) sendMessage.addEventListener("click", ()=>{
-      toast("Message prepared. Demo messaging does not send external notifications.");
-    });
   }
   if(user.role === "student"){
     const toggle = $("#sidebarToggle");
@@ -438,9 +647,9 @@ function studentQuickAction(icon, accent, label, tab){
   </button>`;
 }
 
-function renderStudentActivityTimeline(rec){
+function renderStudentActivityTimeline(rec, userId){
   const rows = [];
-  rec.dtr.forEach(d=>rows.push({date:d.date,time:d.timeIn,title:"Logged Daily Activity",description:d.task,status:d.status}));
+  attendanceForUser(userId).forEach(d=>rows.push({date:d.date,time:d.timeIn,title:"Logged Daily Activity",description:d.task,status:d.status}));
   rec.requirementSubmissions.forEach(r=>{
     rows.push({date:fmtDate(r.submittedAt?new Date(r.submittedAt).toISOString().slice(0,10):""),time:"",title:"Uploaded OJT Requirement",description:r.fileName,status:r.status});
   });
@@ -461,12 +670,13 @@ function renderStudentDashboard(user){
   const rec = studentRecord(user.id);
   const req = state.settings.requiredHours;
   const done = totalApprovedHours(user.id);
-  const pct = Math.min(100, Math.round((done/req)*100));
+  const pct = req > 0 ? Math.min(100, Math.round((done/req)*100)) : 0;
   const pendingReqs = rec.requirementSubmissions.filter(r=>r.status==="pending").length;
-  const pendingDtr = rec.dtr.filter(d=>d.status==="pending").length;
+  const entries = attendanceForUser(user.id);
+  const pendingDtr = entries.filter(d=>d.status==="pending").length;
   const lastFeedback = rec.evaluations[rec.evaluations.length-1];
   const remaining = Math.max(0, req-done);
-  const approvedDays = new Set(rec.dtr.filter(d=>d.status==="approved").map(d=>d.date)).size;
+  const approvedDays = new Set(entries.filter(d=>d.status==="approved").map(d=>d.date)).size;
   const gradeLabel = user.className || user.program || "OJT Student";
  
   return `
@@ -515,9 +725,7 @@ function renderStudentDashboard(user){
         <div><h3>Announcements</h3><p>Messages from your coordinator</p></div>
         <button class="student-link-button" type="button" data-tab="student-messages">View All</button>
       </div>
-      ${studentAnnouncement("Submit Your Weekly DTR","Reminder: weekly attendance entries are due Friday.","Today","high")}
-      ${studentAnnouncement("OJT Evaluation Schedule","Evaluation dates will be announced by your coordinator.","Sep 18","normal")}
-      ${studentAnnouncement("OJT Guidelines","Review updated requirements before submission.","Sep 15","normal")}
+      <div class="admin-empty">No announcements yet.</div>
     </section>
   </div>
 
@@ -527,7 +735,7 @@ function renderStudentDashboard(user){
         <div><h3>Recent Activities</h3><p>Your latest submissions and updates</p></div>
         <button class="student-link-button" type="button" data-tab="dtr">View All</button>
       </div>
-      ${renderStudentActivityTimeline(rec)}
+      ${renderStudentActivityTimeline(rec,user.id)}
     </section>
     <section class="student-panel">
       <div class="student-panel-head">
@@ -535,9 +743,7 @@ function renderStudentDashboard(user){
         <button class="student-link-button" type="button" aria-label="View calendar"><i data-lucide="calendar-days"></i></button>
       </div>
       <div class="student-event-list">
-        ${studentEvent("18","SEP","Progress Review Meeting","8:30 AM · OJT Office","blue")}
-        ${studentEvent("25","SEP","Weekly DTR Deadline","5:00 PM · Online","orange")}
-        ${studentEvent("02","OCT","Company Visit","9:00 AM · Assigned Company","purple")}
+        <div class="admin-empty">No upcoming events have been added.</div>
       </div>
     </section>
   </div>
@@ -614,9 +820,7 @@ function renderStudentMessages(user){
   <div class="student-topbar"><div><div class="student-eyebrow">Communication</div><h2>Messages</h2>
     <div class="student-subtitle">Announcements and messages from teachers.</div></div></div>
   <div class="student-panel student-messages-panel">
-    ${studentAnnouncement("Reminder: Submit Your Weekly DTR","Please submit your weekly attendance record before Friday.","Today","high")}
-    ${studentAnnouncement("OJT Evaluation Schedule","Your coordinator will announce the evaluation schedule soon.","Sep 18","normal")}
-    ${studentAnnouncement("Important OJT Guidelines","Review all requirements before submitting documents.","Sep 15","normal")}
+    <div class="admin-empty">No announcements yet.</div>
   </div>`;
 }
 
@@ -707,8 +911,7 @@ function renderDtrTable(entries, showActions){
 }
  
 function renderStudentDTR(user){
-  const rec = studentRecord(user.id);
-  const sorted = [...rec.dtr].sort((a,b)=> b.date.localeCompare(a.date));
+  const sorted = [...attendanceForUser(user.id)].sort((a,b)=> b.date.localeCompare(a.date));
   return `
   <div class="topbar">
     <div><div class="eyebrow">Training Records</div><h2>Daily Activities</h2>
@@ -719,15 +922,15 @@ function renderStudentDTR(user){
 }
  
 function renderStudentHours(user){
-  const rec = studentRecord(user.id);
+  const entries = attendanceForUser(user.id);
   const req = state.settings.requiredHours;
   const done = totalApprovedHours(user.id);
-  const pendingHrs = Math.round(rec.dtr.filter(d=>d.status==="pending").reduce((s,d)=>s+hoursBetween(d.timeIn,d.timeOut),0)*100)/100;
+  const pendingHrs = Math.round(entries.filter(d=>d.status==="pending").reduce((s,d)=>s+hoursBetween(d.timeIn,d.timeOut),0)*100)/100;
   const remaining = Math.max(0, Math.round((req-done)*100)/100);
-  const pct = Math.min(100, Math.round((done/req)*100));
+  const pct = req > 0 ? Math.min(100, Math.round((done/req)*100)) : 0;
   // weekly breakdown
   const weekMap = {};
-  rec.dtr.filter(d=>d.status==="approved").forEach(d=>{
+  entries.filter(d=>d.status==="approved").forEach(d=>{
     const wk = isoWeek(d.date);
     weekMap[wk] = (weekMap[wk]||0) + hoursBetween(d.timeIn,d.timeOut);
   });
@@ -839,16 +1042,9 @@ function adminQuickAction(icon, accent, label, tab){
   </button>`;
 }
 
-function adminEvent(day, month, title, subtitle, accent){
-  return `<article class="admin-event">
-    <time class="${accent}"><b>${day}</b><span>${month}</span></time>
-    <div><strong>${title}</strong><span>${subtitle}</span></div>
-  </article>`;
-}
-
 function renderRecentActivityCards(students){
   const rows=[];
-  students.forEach(st => studentRecord(st.id).dtr.forEach(d => rows.push({...d, student:st})));
+  students.forEach(st => attendanceForUser(st.id).forEach(d => rows.push({...d, student:st})));
   rows.sort((a,b)=> b.date.localeCompare(a.date));
   if(!rows.length) return `<div class="admin-empty">No recent activities</div>`;
   return `<div class="recent-activity-list">${rows.slice(0,4).map(d=>`
@@ -863,9 +1059,15 @@ function renderRecentActivityCards(students){
 function renderAdminDashboard(user){
   const students = allStudents();
   const totalCompanies = new Set(students.map(st => studentRecord(st.id).company?.name).filter(Boolean)).size;
+  const programCounts = new Map();
+  students.forEach(student => {
+    const program = student.program || "Unspecified";
+    programCounts.set(program, (programCounts.get(program) || 0) + 1);
+  });
+  const programLegend = Array.from(programCounts.keys()).slice(0,4);
   const today = new Date().toISOString().slice(0,10);
-  const presentToday = students.filter(st => studentRecord(st.id).dtr.some(d => d.date === today)).length;
-  const activitiesLogged = students.reduce((total, st) => total + studentRecord(st.id).dtr.length, 0);
+  const presentToday = students.filter(st => attendanceForUser(st.id).some(d => d.date === today)).length;
+  const activitiesLogged = allAttendance().length;
   return `
   <div class="admin-dashboard">
   <div class="admin-header">
@@ -899,14 +1101,13 @@ function renderAdminDashboard(user){
     </section>
     <section class="admin-panel admin-grade-chart">
       <div class="admin-panel-head">
-        <div><h3>Students by Grade</h3><p>Current distribution</p></div>
+        <div><h3>Students by Program</h3><p>Current distribution</p></div>
       </div>
       <canvas id="studentGradeChart" height="190"></canvas>
       <div class="grade-legend">
-        <span><b class="grade-dot grade-blue"></b>Grade 10</span>
-        <span><b class="grade-dot grade-green"></b>Grade 11</span>
-        <span><b class="grade-dot grade-orange"></b>Grade 12</span>
-        <span><b class="grade-dot grade-purple"></b>Others</span>
+        ${programLegend.length ? programLegend.map((program,index)=>`
+          <span><b class="grade-dot grade-${["blue","green","orange","purple"][index]}"></b>${esc(program)}</span>
+        `).join("") : `<span>No student profiles</span>`}
       </div>
     </section>
   </div>
@@ -923,19 +1124,15 @@ function renderAdminDashboard(user){
         <div><h3>Upcoming Events</h3><p>Important schedule</p></div>
         <button class="admin-link-button" type="button" aria-label="Calendar"><i data-lucide="calendar-days"></i></button>
       </div>
-      <div class="event-list">
-        ${adminEvent("18","SEP","Requirements Submission","OJT Requirements","orange")}
-        ${adminEvent("25","SEP","Attendance Review","Weekly DTR approval","blue")}
-        ${adminEvent("02","OCT","Coordinator Meeting","Training office","purple")}
-      </div>
+      <div class="event-list"><div class="admin-empty">No upcoming events have been added.</div></div>
     </section>
   </div>
   <section class="admin-panel admin-quick-actions">
     <div class="admin-panel-head"><div><h3>Quick Actions</h3><p>Common management tasks</p></div></div>
     <div class="quick-actions-grid">
-      ${adminQuickAction("user-plus","blue","Add Student","admin-users")}
+      ${adminQuickAction("users","blue","View Accounts","admin-users")}
       ${adminQuickAction("building-2","green","Add Company","admin-students")}
-      ${adminQuickAction("calendar-check","orange","Mark Attendance","admin-attendance")}
+      ${adminQuickAction("calendar-check","orange","Review Attendance","admin-attendance")}
       ${adminQuickAction("clipboard-plus","purple","Log Activity","admin-daily-activities")}
       ${adminQuickAction("file-chart-column","red","Generate Report","admin-reports")}
       ${adminQuickAction("message-square","blue","Send Message","admin-messages")}
@@ -950,7 +1147,7 @@ function renderAdminDashboard(user){
 
 function renderRecentActivities(students){
   const rows = [];
-  students.forEach(st => studentRecord(st.id).dtr.forEach(d => rows.push({...d, student:st})));
+  students.forEach(st => attendanceForUser(st.id).forEach(d => rows.push({...d, student:st})));
   rows.sort((a,b)=> b.date.localeCompare(a.date));
   const recentRows = rows.slice(0,5);
   if(!recentRows.length) return `<div class="empty"><b>No recent activities</b>Student activity records will appear here.</div>`;
@@ -977,7 +1174,7 @@ function renderStudentsTable(students){
     <tbody>
     ${students.map(st=>{
       const done = totalApprovedHours(st.id);
-      const pct = Math.min(100, Math.round((done/req)*100));
+      const pct = req > 0 ? Math.min(100, Math.round((done/req)*100)) : 0;
       const rec = studentRecord(st.id);
       return `
       <tr>
@@ -996,30 +1193,18 @@ function renderStudentsTable(students){
 function renderAdminUsers(user){
   return `
   <div class="topbar">
-    <div><div class="eyebrow">Access Control</div><h2>User Accounts</h2><div class="sub">Manage accounts, roles, and access.</div></div>
-    <button class="btn gold" id="newUserBtn">+ Add Account</button>
+    <div><div class="eyebrow">Access Control</div><h2>User Accounts</h2><div class="sub">Backend-authenticated accounts. Manage student profiles in Student Monitoring.</div></div>
   </div>
   <div class="card">
     <table class="ledger">
-      <thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Status</th><th>Joined</th><th></th></tr></thead>
+      <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th></tr></thead>
       <tbody>
       ${state.users.map(u => `
         <tr>
-          <td><b>${esc(u.fullName)}</b><div class="mono-cell">${esc(u.email)}</div></td>
-          <td class="mono-cell">${esc(u.username)}</td>
+          <td><b>${esc(u.fullName)}</b></td>
+          <td class="mono-cell">${esc(u.email)}</td>
           <td><span class="tag-role ${u.role}">${u.role}</span></td>
           <td><span class="pill ${u.active?'active':'inactive'}">${u.active?'Active':'Disabled'}</span></td>
-          <td class="mono-cell">${fmtDateTime(u.createdAt)}</td>
-          <td style="display:flex; gap:8px; align-items:center;">
-            <label class="switch" title="Toggle active">
-              <input type="checkbox" data-toggle-active="${u.id}" ${u.active?'checked':''} ${u.id===user.id?'disabled':''}>
-              <span class="slider"></span>
-            </label>
-            <select data-change-role="${u.id}" class="mono" style="font-size:12px; padding:5px 6px; border-radius:6px; border:1px solid var(--line);" ${u.id===user.id?'disabled':''}>
-              <option value="student" ${u.role==='student'?'selected':''}>student</option>
-              <option value="coordinator" ${u.role==='coordinator'?'selected':''}>coordinator</option>
-            </select>
-          </td>
         </tr>`).join("")}
       </tbody>
     </table>
@@ -1036,7 +1221,7 @@ function renderAdminStudents(user){
  
 function renderAdminAttendance(user){
   const rows = [];
-  allStudents().forEach(st => studentRecord(st.id).dtr.forEach(d => rows.push({...d, student:st})));
+  allStudents().forEach(st => attendanceForUser(st.id).forEach(d => rows.push({...d, student:st})));
   rows.sort((a,b)=> (a.status==='pending'?0:1) - (b.status==='pending'?0:1) || b.date.localeCompare(a.date));
   return `
   <div class="topbar"><div><div class="eyebrow">Verification</div><h2>Attendance Approvals</h2>
@@ -1058,8 +1243,8 @@ function renderAdminAttendance(user){
           <td>
             ${d.status==='pending' ? `
               <div style="display:flex; gap:6px;">
-                <button class="btn small gold" data-dtr-approve="${d.student.id}|${d.id}">Approve</button>
-                <button class="btn small danger" data-dtr-reject="${d.student.id}|${d.id}">Reject</button>
+                <button class="btn small gold" data-dtr-approve="${d.id}">Approve</button>
+                <button class="btn small danger" data-dtr-reject="${d.id}">Reject</button>
               </div>` : `<span class="mono-cell" style="color:var(--muted);">reviewed</span>`}
           </td>
         </tr>`).join("")}
@@ -1070,7 +1255,7 @@ function renderAdminAttendance(user){
 
 function renderAdminDailyActivities(user){
   const rows = [];
-  allStudents().forEach(st => studentRecord(st.id).dtr.forEach(d => rows.push({...d, student:st})));
+  allStudents().forEach(st => attendanceForUser(st.id).forEach(d => rows.push({...d, student:st})));
   rows.sort((a,b)=> b.date.localeCompare(a.date));
   return `
   <div class="topbar"><div><div class="eyebrow">Training Records</div><h2>Daily Activities</h2>
@@ -1095,7 +1280,7 @@ function renderAdminReports(user){
   const students = allStudents();
   const companies = new Set(students.map(st => studentRecord(st.id).company?.name).filter(Boolean)).size;
   const approvedHours = students.reduce((total, st) => total + totalApprovedHours(st.id), 0);
-  const attendanceRecords = students.reduce((total, st) => total + studentRecord(st.id).dtr.length, 0);
+  const attendanceRecords = allAttendance().length;
   return `
   <div class="topbar"><div><div class="eyebrow">OJT Reports</div><h2>Training Reports</h2>
     <div class="sub">Summary of student placements, attendance, and completed training hours.</div></div></div>
@@ -1111,26 +1296,10 @@ function renderAdminReports(user){
 }
 
 function renderAdminMessages(user){
-  const students = allStudents();
   return `
   <div class="topbar"><div><div class="eyebrow">Communication</div><h2>Messages</h2>
-    <div class="sub">Send important updates to students and coordinators.</div></div></div>
-  <div class="admin-messages-grid">
-    <div class="admin-panel">
-      <div class="admin-panel-head"><div><h3>Recipients</h3><p>${students.length} student accounts</p></div></div>
-      <div class="message-recipient-list">
-        ${students.length ? students.map(st=>`
-          <label><input type="checkbox" value="${esc(st.id)}"> <span>${esc(st.fullName)}</span></label>
-        `).join("") : `<div class="admin-empty">No student accounts</div>`}
-      </div>
-    </div>
-    <form class="admin-panel admin-message-form">
-      <div class="admin-panel-head"><div><h3>New Message</h3><p>Compose an announcement</p></div></div>
-      <div class="field"><label>Subject</label><input name="subject" placeholder="Message subject" required></div>
-      <div class="field"><label>Message</label><textarea name="message" rows="7" placeholder="Write your message..." required></textarea></div>
-      <button class="btn" type="button" id="demoSendMessage">Send Message</button>
-    </form>
-  </div>`;
+    <div class="sub">Backend messaging is not implemented yet.</div></div></div>
+  <div class="card empty"><b>Messaging is not connected yet</b>Messages are not stored or sent by the current backend.</div>`;
 }
 
 function renderAdminProfile(user){
@@ -1169,21 +1338,20 @@ function initTeacherDashboard(){
 
   const lineCanvas = $("#weeklyAttendanceChart");
   if(lineCanvas){
-    const attendanceRows = allStudents().flatMap(st=>studentRecord(st.id).dtr);
-    const sampleCounts = [72,82,78,88,84,68];
+    const attendanceRows = allAttendance();
     const actualCounts = [0,1,2,3,4,5].map(day=>{
       const count = attendanceRows.filter(d=>{
         if(!d.date) return false;
         const index = (new Date(d.date+"T00:00:00").getDay()+6)%7;
         return index === day;
       }).length;
-      return allStudents().length ? Math.round((count/allStudents().length)*100) : sampleCounts[day];
+      return allStudents().length ? Math.round((count/allStudents().length)*100) : 0;
     });
     const chart = new Chart(lineCanvas,{
       type:"line",
       data:{labels:["Mon","Tue","Wed","Thu","Fri","Sat"],datasets:[{
         label:"Attendance",
-        data: actualCounts.some(v=>v>0) ? actualCounts : sampleCounts,
+        data: actualCounts,
         borderColor:"#3478F6",
         backgroundColor:"rgba(52,120,246,.10)",
         fill:true,
@@ -1209,11 +1377,17 @@ function initTeacherDashboard(){
 
   const doughnutCanvas = $("#studentGradeChart");
   if(doughnutCanvas){
+    const programCounts = new Map();
+    allStudents().forEach(student => {
+      const program = student.program || "Unspecified";
+      programCounts.set(program, (programCounts.get(program) || 0) + 1);
+    });
+    const programs = Array.from(programCounts.entries());
     const chart = new Chart(doughnutCanvas,{
       type:"doughnut",
       data:{
-        labels:["Grade 10","Grade 11","Grade 12","Others"],
-        datasets:[{data:[12,18,10,6],backgroundColor:["#3478F6","#27AE60","#F5A623","#7B61FF"],borderWidth:0,hoverOffset:4}]
+        labels:programs.length ? programs.map(([program])=>program) : ["No students"],
+        datasets:[{data:programs.length ? programs.map(([,count])=>count) : [0],backgroundColor:["#3478F6","#27AE60","#F5A623","#7B61FF"],borderWidth:0,hoverOffset:4}]
       },
       options:{
         responsive:true,
@@ -1328,27 +1502,6 @@ function modalNewDtr(){
   </div>`;
 }
  
-function modalNewUser(){
-  return () => `
-  <div class="modal-overlay" id="modalOverlay">
-    <div class="modal">
-      <div class="modal-head"><h3>Add Account</h3><button data-close-modal>✕</button></div>
-      <form id="newUserForm">
-        <div class="field"><label>Full Name</label><input name="fullName" required></div>
-        <div class="field-row">
-          <div class="field"><label>Username</label><input name="username" required></div>
-          <div class="field"><label>Temp. Password</label><input name="password" minlength="6" required></div>
-        </div>
-        <div class="field"><label>Email</label><input name="email" type="email" required></div>
-        <div class="field"><label>Role</label>
-          <select name="role"><option value="student">student</option><option value="coordinator">coordinator</option></select>
-        </div>
-        <button class="btn gold" type="submit" style="width:100%;">Create Account</button>
-      </form>
-    </div>
-  </div>`;
-}
- 
 function modalManageStudent(studentId){
   const st = state.users.find(u=>u.id===studentId);
   const rec = studentRecord(studentId);
@@ -1357,6 +1510,20 @@ function modalManageStudent(studentId){
     <div class="modal" style="max-width:600px;">
       <div class="modal-head"><h3>${esc(st.fullName)}</h3><button data-close-modal>✕</button></div>
       <p class="hint" style="margin-top:-8px;">${esc(st.program||"")} · ID ${esc(st.studentId||"—")} · Approved hours: ${totalApprovedHours(studentId)} / ${state.settings.requiredHours}</p>
+      <hr class="divider">
+      <h3 style="font-size:15px; margin-bottom:10px;">Student Profile</h3>
+      <form id="studentProfileForm">
+        <div class="field-row">
+          <div class="field"><label>Student ID</label><input name="studentId" maxlength="50" value="${esc(st.studentId||"")}" required></div>
+          <div class="field"><label>Program</label><input name="program" maxlength="100" value="${esc(st.program||"")}" required></div>
+        </div>
+        <div class="field-row">
+          <div class="field"><label>Class</label><input name="className" maxlength="100" value="${esc(st.className||"")}"></div>
+          <div class="field"><label>Roll Number</label><input name="rollNo" type="number" min="1" step="1" value="${esc(st.rollNo||"")}"></div>
+        </div>
+        <div class="field"><label>Phone</label><input name="phone" type="tel" maxlength="32" value="${esc(st.phone||"")}"></div>
+        <button class="btn gold" type="submit" style="width:100%;">Save Profile</button>
+      </form>
       <hr class="divider">
       <h3 style="font-size:15px; margin-bottom:10px;">Assign / Update Company</h3>
       <form id="assignCompanyForm">
@@ -1394,6 +1561,30 @@ function bindModalEvents(){
   overlay.addEventListener("click", e=>{ if(e.target === overlay) closeModal(); });
   const closeBtn = $("[data-close-modal]");
   if(closeBtn) closeBtn.addEventListener("click", closeModal);
+
+  const studentProfileForm = $("#studentProfileForm");
+  if(studentProfileForm) studentProfileForm.addEventListener("submit", async e=>{
+    e.preventDefault();
+    const fd = new FormData(studentProfileForm);
+    const student = state.users.find(u=>u.id===pendingStudentId);
+    try {
+      await apiRequest(`/students/${encodeURIComponent(student.profileId)}`, {
+        method: "PUT",
+        body: {
+          studentId: fd.get("studentId"),
+          program: fd.get("program"),
+          className: fd.get("className"),
+          rollNo: fd.get("rollNo") ? Number(fd.get("rollNo")) : "",
+          phone: fd.get("phone")
+        }
+      });
+      await loadAttendanceData(currentUser());
+      closeModal();
+      toast("Student profile updated.");
+    } catch (error) {
+      toast(error.message || "Could not update the student profile.", true);
+    }
+  });
  
   const reqForm = $("#reqSubmitForm");
   if(reqForm) reqForm.addEventListener("submit", async e=>{
@@ -1414,24 +1605,24 @@ function bindModalEvents(){
     e.preventDefault();
     const fd = new FormData(dtrForm);
     const user = currentUser();
-    const rec = studentRecord(user.id);
     const timeIn = fd.get("timeIn"), timeOut = fd.get("timeOut");
     if(hoursBetween(timeIn,timeOut) <= 0){ toast("Time out must be after time in.", true); return; }
-    rec.dtr.push({ id:uid("d"), date:fd.get("date"), timeIn, timeOut, task:fd.get("task"), status:"pending", remarks:"" });
-    await saveState(); closeModal(); toast("Time log entry submitted.");
-  });
- 
-  const newUserForm = $("#newUserForm");
-  if(newUserForm) newUserForm.addEventListener("submit", async e=>{
-    e.preventDefault();
-    const fd = new FormData(newUserForm);
-    const username = fd.get("username");
-    if(state.users.some(u=>u.username.toLowerCase()===username.toLowerCase())){ toast("Username already exists.", true); return; }
-    const id = uid("u");
-    state.users.push({ id, username, password:fd.get("password"), role:fd.get("role"),
-      fullName:fd.get("fullName"), email:fd.get("email"), active:true, createdAt: Date.now() });
-    if(fd.get("role")==="student") studentRecord(id);
-    await saveState(); closeModal(); toast("Account created.");
+    try {
+      await apiRequest("/attendance/me", {
+        method: "POST",
+        body: {
+          date: fd.get("date"),
+          timeIn,
+          timeOut,
+          task: fd.get("task")
+        }
+      });
+      await loadAttendanceData(user);
+      closeModal();
+      toast("Time log entry submitted.");
+    } catch (error) {
+      toast(error.message || "Could not submit the time log entry.", true);
+    }
   });
  
   const assignForm = $("#assignCompanyForm");
@@ -1481,33 +1672,35 @@ function bindTabEvents(user){
   }
  
   if(user.role === "coordinator"){
-    const newUserBtn = $("#newUserBtn");
-    if(newUserBtn) newUserBtn.addEventListener("click", ()=> openModal(modalNewUser()));
- 
-    $$("[data-toggle-active]").forEach(cb => cb.addEventListener("change", async ()=>{
-      const u = state.users.find(x=>x.id===cb.dataset.toggleActive);
-      u.active = cb.checked;
-      await saveState(); toast(`${u.fullName} ${u.active?'activated':'disabled'}.`); render();
-    }));
-    $$("[data-change-role]").forEach(sel => sel.addEventListener("change", async ()=>{
-      const u = state.users.find(x=>x.id===sel.dataset.changeRole);
-      u.role = sel.value;
-      if(u.role==="student") studentRecord(u.id);
-      await saveState(); toast(`${u.fullName}'s role set to ${u.role}.`); render();
-    }));
     $$("[data-view-student]").forEach(b=> b.addEventListener("click", ()=>{
       pendingStudentId = b.dataset.viewStudent;
       openModal(modalManageStudent(pendingStudentId));
     }));
     $$("[data-dtr-approve]").forEach(b=> b.addEventListener("click", async ()=>{
-      const [sid,did] = b.dataset.dtrApprove.split("|");
-      const entry = studentRecord(sid).dtr.find(d=>d.id===did);
-      entry.status = "approved"; await saveState(); toast("Attendance approved."); render();
+      try {
+        await apiRequest(`/attendance/${encodeURIComponent(b.dataset.dtrApprove)}/review`, {
+          method: "PATCH",
+          body: { status: "approved" }
+        });
+        await loadAttendanceData(user);
+        toast("Attendance approved.");
+        render();
+      } catch (error) {
+        toast(error.message || "Could not approve attendance.", true);
+      }
     }));
     $$("[data-dtr-reject]").forEach(b=> b.addEventListener("click", async ()=>{
-      const [sid,did] = b.dataset.dtrReject.split("|");
-      const entry = studentRecord(sid).dtr.find(d=>d.id===did);
-      entry.status = "rejected"; await saveState(); toast("Attendance rejected.", true); render();
+      try {
+        await apiRequest(`/attendance/${encodeURIComponent(b.dataset.dtrReject)}/review`, {
+          method: "PATCH",
+          body: { status: "rejected" }
+        });
+        await loadAttendanceData(user);
+        toast("Attendance rejected.", true);
+        render();
+      } catch (error) {
+        toast(error.message || "Could not reject attendance.", true);
+      }
     }));
     $$("[data-req-approve]").forEach(b=> b.addEventListener("click", async ()=>{
       const [sid,rid] = b.dataset.reqApprove.split("|");
@@ -1547,6 +1740,7 @@ function bindTabEvents(user){
    ========================================================= */
 (async function init(){
   await loadState();
+  await restoreSession();
   render();
 })();
 </script>

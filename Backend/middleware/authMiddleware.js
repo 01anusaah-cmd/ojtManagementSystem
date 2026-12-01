@@ -1,35 +1,52 @@
+const mongoose = require("mongoose");
 const jwt = require("jsonwebtoken");
+const User = require("../models/User");
 
-const protect = (req, res, next) => {
+const protect = async (req, res, next) => {
+    const authHeader = req.headers.authorization;
+
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+        return res.status(401).json({
+            message: "Not authorized. Token missing."
+        });
+    }
+
+    let decoded;
     try {
-        const authHeader = req.headers.authorization;
-
-        // Check if token exists
-        if (!authHeader || !authHeader.startsWith("Bearer ")) {
-            return res.status(401).json({
-                message: "Not authorized. Token missing."
-            });
-        }
-
-        // Extract token
-        const token = authHeader.split(" ")[1];
-
-        // Verify token
-        const decoded = jwt.verify(
-            token,
-            process.env.JWT_SECRET
-        );
-
-        // Attach user information to request
-        req.user = decoded;
-
-        next();
-
+        decoded = jwt.verify(authHeader.slice(7), process.env.JWT_SECRET);
     } catch (error) {
         return res.status(401).json({
             message: "Invalid or expired token."
         });
     }
+
+    if (!decoded || !mongoose.isValidObjectId(decoded.id)) {
+        return res.status(401).json({
+            message: "Invalid or expired token."
+        });
+    }
+
+    let user;
+    try {
+        user = await User.findById(decoded.id).select("role isActive");
+    } catch (error) {
+        return res.status(500).json({
+            message: "Unable to verify the account."
+        });
+    }
+
+    if (!user || user.isActive === false) {
+        return res.status(401).json({
+            message: "This account is unavailable. Please sign in again."
+        });
+    }
+
+    req.user = {
+        id: user._id.toString(),
+        role: user.role
+    };
+
+    return next();
 };
 
 module.exports = protect;
