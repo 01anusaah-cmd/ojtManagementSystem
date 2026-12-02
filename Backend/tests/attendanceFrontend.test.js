@@ -108,7 +108,7 @@ test("active dashboard maps API attendance and counts only approved hours", asyn
     assert.equal(context.allStudents().length, 1);
     assert.equal(context.totalApprovedHours(studentUserId), 9);
     assert.equal(context.pendingDtrCount(), 1);
-    assert.deepEqual(requests.map((url) => new URL(url).pathname), [
+    assert.deepEqual(requests.map((url) => new URL(url, "http://127.0.0.1:5500").pathname), [
         "/api/students",
         "/api/attendance"
     ]);
