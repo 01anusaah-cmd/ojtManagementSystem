@@ -1,55 +1,100 @@
-﻿
-/* =========================================================
-   OJT / INTERNSHIP MANAGEMENT SYSTEM â€” front-end prototype
-   Persistence: window.storage (personal, key "ojt_system_state")
-   ========================================================= */
- 
+﻿const API_URL = "http://localhost:3000/api";
 const STORAGE_KEY = "ojt_system_state";
 let state = null;          // full app data
 let session = null;        // { userId }
 let currentTab = null;     // active nav tab per role
 let activeModal = null;    // modal render fn
- 
-/* ---------------- Seed data ---------------- */
-function seedState(){
-  const now = Date.now();
-  return {
-    users: [
-      { id:"u_admin", username:"admin", password:"admin123", role:"coordinator",
-        fullName:"Grace Manalo", email:"grace.manalo@college.edu", active:true, createdAt: now },
-      { id:"u_student1", username:"jdelacruz", password:"student123", role:"student",
-        fullName:"Juan Dela Cruz", email:"juan.delacruz@student.edu", active:true,
-        program:"BS Information Technology", studentId:"2023-00412", createdAt: now }
-    ],
-    settings:{
-      requiredHours: 486,
-      deadlines:{ requirements:"2026-09-15", dtrSubmission:"Weekly, every Friday" },
-      templates:[
-        { id:"t1", name:"Endorsement Letter", description:"Signed by department chair, addressed to host company." },
-        { id:"t2", name:"Parent / Guardian Consent", description:"Required for trainees under 18." },
-        { id:"t3", name:"Medical Certificate", description:"Fit-to-work certificate, issued within 30 days." },
-        { id:"t4", name:"Memorandum of Agreement", description:"Tripartite MOA between school, student, and company." },
-        { id:"t5", name:"Resume / CV", description:"Updated resume for the host company's records." }
-      ]
-    },
-    studentData:{
-      "u_student1":{
-        company:{ name:"Northfield Software Solutions", address:"4th Flr, Meridian Tower, Bagmati", supervisor:"Engr. Liza Ramos", contact:"+977-1-4XXXXXX", assignedAt: now },
-        requirementSubmissions:[
-          { id:"rs1", templateId:"t1", fileName:"endorsement_letter_jdelacruz.pdf", note:"Signed by Dr. Santos.", status:"approved", submittedAt: now, reviewedAt: now, remarks:"Complete." },
-          { id:"rs2", templateId:"t5", fileName:"resume_jdelacruz_v2.pdf", note:"", status:"pending", submittedAt: now }
-        ],
-        dtr:[
-          { id:"d1", date:"2026-08-18", timeIn:"08:00", timeOut:"17:00", task:"Environment setup and onboarding orientation.", status:"approved", remarks:"" },
-          { id:"d2", date:"2026-08-19", timeIn:"08:05", timeOut:"17:10", task:"Assisted in QA testing for billing module.", status:"approved", remarks:"" },
-          { id:"d3", date:"2026-08-20", timeIn:"08:00", timeOut:"16:30", task:"Attended sprint planning; drafted test cases.", status:"pending", remarks:"" }
-        ],
-        evaluations:[
-          { id:"e1", date:"2026-08-15", by:"Engr. Liza Ramos", rating:4, comments:"Juan shows strong initiative and picks up new tools quickly. Continue improving documentation habits.",
-            competencies:{ "Technical Skill":80, "Punctuality":90, "Communication":75, "Initiative":85 } }
-        ]
-      }
+
+//login API function
+async function loginUser(email, password) {
+    try {
+        const response = await fetch(`${API_URL}/auth/login`, {
+            method: "POST",
+
+            headers: {
+                "Content-Type": "application/json"
+            },
+
+            body: JSON.stringify({
+                email: email,
+                password: password
+            })
+        });
+
+async function getCurrentUser() {
+    const token = sessionStorage.getItem("token");
+
+    if (!token) {
+        throw new Error("No login token found. Please log in.");
     }
+
+    const response = await fetch(`${API_URL}/auth/me`, {
+        method: "GET",
+        headers: {
+            "Authorization": `Bearer ${token}`
+        }
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+        throw new Error(data.message || "Failed to get user information");
+    }
+
+    return data;
+}
+
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(data.message || "Login failed");
+        }
+
+        sessionStorage.setItem("token", data.token);
+
+        sessionStorage.setItem(
+            "user",
+            JSON.stringify(data.user)
+        );
+
+        return data;
+
+    } catch (error) {
+        console.error("Login error:", error);
+        throw error;
+    }
+}
+
+const loginForm = document.getElementById("loginForm");
+
+loginForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+
+    const email = document.getElementById("email").value.trim();
+    const password = document.getElementById("password").value;
+
+    try {
+        const data = await loginUser(email, password);
+
+        alert("Login successful!");
+
+        redirectUser(data.user);
+
+    } catch (error) {
+        alert(error.message);
+    }
+});
+ 
+/* ---------------- Initial empty state ---------------- */
+function seedState(){
+  return {
+    users: [],
+    settings:{
+      requiredHours: 0,
+      deadlines:{ requirements:"", dtrSubmission:"" },
+      templates:[]
+    },
+    studentData:{}
   };
 }
  
@@ -130,7 +175,14 @@ function doRegister(data){
   currentTab = "dashboard";
   return null;
 }
-function doLogout(){ session=null; currentTab=null; render(); }
+function doLogout() {
+    sessionStorage.removeItem("token");
+
+    session = null;
+    currentTab = null;
+
+    render();
+}
  
 /* =========================================================
    RENDER: ROOT ROUTER
@@ -152,6 +204,21 @@ function render(){
     document.body.appendChild(wrap.firstElementChild);
     bindModalEvents();
   }
+}
+
+function redirectUser(user) {
+    if (user.role === "teacher") {
+        window.location.href = "teacherDashboard.html";
+    } else if (user.role === "student") {
+        window.location.href = "studentDashboard.html";
+    }
+}
+
+function logoutUser() {
+    sessionStorage.removeItem("token");
+    sessionStorage.removeItem("user");
+
+    window.location.href = "index.html";
 }
  
 /* =========================================================
@@ -185,16 +252,16 @@ function renderAuth(){
 function renderLoginForm(){
   return `
   <form id="loginForm">
-    <div class="field"><label>Username</label><input name="username" autocomplete="username" placeholder="e.g. jdelacruz" required></div>
+    <div class="field"><label>Username</label><input name="username" autocomplete="username" placeholder="Enter username" required></div>
     <div class="field"><label>Password</label><input name="password" type="password" autocomplete="current-password" placeholder="â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢" required></div>
     <button class="btn gold" type="submit" style="width:100%; padding:11px; margin-top:6px;">Sign in â†’</button>
-    <p class="hint">Demo accounts â€” Coordinator: <b class="mono">admin / admin123</b><br>Trainee: <b class="mono">jdelacruz / student123</b></p>
+    <p class="hint">Sign in with your registered account.</p>
   </form>`;
 }
 function renderRegisterForm(){
   return `
   <form id="registerForm">
-    <div class="field"><label>Full Name</label><input name="fullName" placeholder="Juan Dela Cruz" required></div>
+    <div class="field"><label>Full Name</label><input name="fullName" placeholder="Enter full name" required></div>
     <div class="field-row">
       <div class="field"><label>Student ID</label><input name="studentId" placeholder="2026-00123" required></div>
       <div class="field"><label>Program</label><input name="program" placeholder="BS Information Technology" required></div>
@@ -210,24 +277,75 @@ function renderRegisterForm(){
 }
 function bindAuthEvents(){
   $$(".auth-tab").forEach(t => t.addEventListener("click", ()=>{ authMode = t.dataset.mode; authError=""; render(); }));
-  const lf = $("#loginForm");
-  if(lf) lf.addEventListener("submit", e=>{
-    e.preventDefault();
-    const fd = new FormData(lf);
-    const err = doLogin(fd.get("username"), fd.get("password"));
-    if(err){ authError = err; render(); } else { authError=""; render(); toast(`Welcome back, ${currentUser().fullName.split(" ")[0]}.`); }
-  });
-  const rf = $("#registerForm");
-  if(rf) rf.addEventListener("submit", async e=>{
-    e.preventDefault();
-    const fd = new FormData(rf);
-    const data = Object.fromEntries(fd.entries());
-    const err = doRegister(data);
-    if(err){ authError = err; render(); }
-    else { authError=""; await saveState(); render(); toast("Trainee account created. Welcome!"); }
-  });
+const lf = $("#loginForm");
+
+if (lf) {
+    lf.addEventListener("submit", async (e) => {
+        e.preventDefault();
+
+        const fd = new FormData(lf);
+
+        const email = fd.get("email").trim();
+        const password = fd.get("password");
+
+        try {
+            const data = await loginUser(email, password);
+
+            // Check whether the account matches the selected login tab
+            const expectedRole = authRole === "teacher" ? "teacher" : "student";
+
+            if (data.user.role !== expectedRole) {
+                sessionStorage.removeItem("token");
+                throw new Error(`This account is not registered as a ${authRole}.`);
+            }
+
+            // Convert backend user data into the format
+            // expected by your existing frontend dashboard
+            const appUser = {
+                id: String(data.user.id),
+                username: data.user.email,
+                fullName: data.user.name,
+                email: data.user.email,
+                role: data.user.role === "teacher" ? "coordinator" : "student",
+                studentId: "",
+                program: "",
+                active: true
+            };
+
+            // Add the authenticated user to frontend state
+            const existingIndex = state.users.findIndex(
+                u => u.id === appUser.id
+            );
+
+            if (existingIndex >= 0) {
+                state.users[existingIndex] = appUser;
+            } else {
+                state.users.push(appUser);
+            }
+
+            session = { userId: appUser.id };
+
+            currentTab = appUser.role === "coordinator"
+                ? "admin-dashboard"
+                : "dashboard";
+
+            if (appUser.role === "student") {
+                studentRecord(appUser.id);
+            }
+
+            authError = "";
+
+            render();
+
+            toast(`Welcome back, ${appUser.fullName.split(" ")[0]}.`);
+
+        } catch (error) {
+            authError = error.message;
+            render();
+        }
+    });
 }
- 
+}
 /* =========================================================
    APP SHELL
    ========================================================= */
@@ -323,7 +441,7 @@ function renderStudentDashboard(user){
   const rec = studentRecord(user.id);
   const req = state.settings.requiredHours;
   const done = totalApprovedHours(user.id);
-  const pct = Math.min(100, Math.round((done/req)*100));
+  const pct = req > 0 ? Math.min(100, Math.round((done/req)*100)) : 0;
   const circumference = 2*Math.PI*54;
   const offset = circumference * (1 - pct/100);
   const pendingReqs = rec.requirementSubmissions.filter(r=>r.status==="pending").length;
@@ -470,7 +588,7 @@ function renderStudentHours(user){
   const done = totalApprovedHours(user.id);
   const pendingHrs = Math.round(rec.dtr.filter(d=>d.status==="pending").reduce((s,d)=>s+hoursBetween(d.timeIn,d.timeOut),0)*100)/100;
   const remaining = Math.max(0, Math.round((req-done)*100)/100);
-  const pct = Math.min(100, Math.round((done/req)*100));
+  const pct = req > 0 ? Math.min(100, Math.round((done/req)*100)) : 0;
   // weekly breakdown
   const weekMap = {};
   rec.dtr.filter(d=>d.status==="approved").forEach(d=>{
@@ -546,7 +664,7 @@ function allStudents(){ return state.users.filter(u=>u.role==="student"); }
 function renderAdminDashboard(user){
   const students = allStudents();
   const req = state.settings.requiredHours;
-  const avgPct = students.length ? Math.round(students.reduce((s,st)=> s + Math.min(100,(totalApprovedHours(st.id)/req)*100), 0)/students.length) : 0;
+  const avgPct = students.length && req > 0 ? Math.round(students.reduce((s,st)=> s + Math.min(100,(totalApprovedHours(st.id)/req)*100), 0)/students.length) : 0;
   const unassigned = students.filter(st => !studentRecord(st.id).company).length;
   return `
   <div class="topbar"><div><div class="eyebrow">Coordinator Dashboard</div><h2>Records Office Overview</h2>
@@ -583,7 +701,7 @@ function renderStudentsTable(students){
     <tbody>
     ${students.map(st=>{
       const done = totalApprovedHours(st.id);
-      const pct = Math.min(100, Math.round((done/req)*100));
+      const pct = req > 0 ? Math.min(100, Math.round((done/req)*100)) : 0;
       const rec = studentRecord(st.id);
       return `
       <tr>

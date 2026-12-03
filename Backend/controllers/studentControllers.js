@@ -266,6 +266,12 @@ const updateStudent = async (req, res) => {
             return res.status(404).json({ message: "Student not found." });
         }
 
+        if (student.isActive === false) {
+            return res.status(409).json({
+                message: "Inactive student profiles cannot be updated."
+            });
+        }
+
         if (body.studentId !== undefined) {
             const legacyStudentIdQuery = {
                 "studentProfile.studentId": body.studentId.trim().toLowerCase()

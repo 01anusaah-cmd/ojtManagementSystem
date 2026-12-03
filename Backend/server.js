@@ -6,6 +6,8 @@ require("dotenv").config();
 const studentRoutes = require("./routes/studentRoutes");
 const authRoutes = require("./routes/authRoutes");
 const attendanceRoutes = require("./routes/attendanceRoutes");
+const companyRoutes = require("./routes/companyRoutes");
+const placementRoutes = require("./routes/placementRoutes");
 
 const app = express();
 
@@ -23,6 +25,8 @@ app.use(express.json());
 app.use("/api/students", studentRoutes);
 app.use("/api/auth", authRoutes);
 app.use("/api/attendance", attendanceRoutes);
+app.use("/api/companies", companyRoutes);
+app.use("/api/placements", placementRoutes);
 
 mongoose
     .connect(process.env.MONGO_URI)

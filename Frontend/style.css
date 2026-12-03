@@ -277,6 +277,11 @@
   .ledger tbody tr:last-child td{ border-bottom:2px solid var(--ink); }
   .ledger tbody tr:hover{ background:rgba(200,155,60,0.06); }
   .ledger .mono-cell{ font-family:'IBM Plex Mono',monospace; font-size:12.5px; color:var(--ink-soft); }
+  .table-scroll{ width:100%; overflow-x:auto; }
+  .placement-actions{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .placement-completion{ align-items:flex-end; margin-top:12px; }
+  .placement-completion .field{ flex:1; min-width:160px; margin-bottom:0; }
+  .company-inactive{ background:#F8F7F2; color:var(--muted); }
  
   .pill{
     display:inline-flex; align-items:center; gap:5px; padding:3px 10px; border-radius:20px; font-size:11px; font-weight:700;
@@ -290,6 +295,9 @@
   .pill.active{ background:#E6EEE2; color:var(--ivy); }
   .pill.inactive{ background:#EEECE4; color:var(--muted); }
   .pill.notsubmitted{ background:#EEECE4; color:var(--muted); }
+  .pill.completed{ background:#E5EAF2; color:var(--ink-soft); }
+  .pill.transferred{ background:#FBF1DC; color:var(--gold-deep); }
+  .pill.unknown{ background:#EEECE4; color:var(--muted); }
  
   .empty{ text-align:center; padding:48px 20px; color:var(--muted); }
   .empty b{ display:block; color:var(--ink); font-family:'Fraunces',serif; font-size:17px; margin-bottom:6px; font-weight:600;}

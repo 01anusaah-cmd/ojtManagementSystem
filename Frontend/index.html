@@ -26,6 +26,21 @@ let studentCharts = [];
 let teacherClockTimer = null;
 let studentClockTimer = null;
 let attendanceByUser = {};
+let companies = [];
+let placements = [];
+let companiesStatus = "idle";
+let placementsStatus = "idle";
+let companiesError = "";
+let placementsError = "";
+let studentPlacement = null;
+let studentPlacementStatus = "idle";
+let studentPlacementError = "";
+let studentRosterStatus = "idle";
+let studentRosterError = "";
+let studentProfileDetails = null;
+let studentProfileStatus = "idle";
+let studentProfileError = "";
+let studentProfileRequestId = 0;
  
 /* ---------------- Initial empty state ---------------- */
 function seedState(){
@@ -89,8 +104,8 @@ function totalApprovedHours(userId){
 }
 function attendanceForUser(userId){ return attendanceByUser[userId] || []; }
 function allAttendance(){ return Object.values(attendanceByUser).flat(); }
-function closeModal(){ activeModal = null; render(); }
-function openModal(fn){ activeModal = fn; render(); }
+function closeModal(){ studentProfileRequestId++; activeModal = null; render(); }
+function openModal(fn){ studentProfileRequestId++; activeModal = fn; render(); }
 
 /* ---------------- Backend API ---------------- */
 
@@ -112,10 +127,51 @@ async function apiRequest(path, { method = "GET", body } = {}) {
     const data = await response.json();
 
     if (!response.ok) {
-        throw new Error(data.message || `Request failed (${response.status}).`);
+        const error = new Error(data.message || `Request failed (${response.status}).`);
+        error.status = response.status;
+        error.code = data.code;
+        error.currentPlacement = data.currentPlacement;
+        throw error;
     }
 
     return data;
+}
+
+async function createPlacementWithTransferConfirmation(body) {
+    try {
+        const placement = await apiRequest("/placements", { method: "POST", body });
+        return { placement, transferred: false };
+    } catch (error) {
+        if (error.code !== "TRANSFER_CONFIRMATION_REQUIRED") {
+            throw error;
+        }
+
+        const currentPlacement = error.currentPlacement;
+        if (!currentPlacement?._id) {
+            throw new Error("The server requires transfer confirmation but did not return the current placement ID. Refresh placement history before trying again.");
+        }
+
+        const companyName = currentPlacement.company?.name || "the current company";
+        const startDate = currentPlacement.startDate
+            ? ` (started ${fmtDate(currentPlacement.startDate)})`
+            : "";
+        if (!window.confirm(
+            `The student is currently placed at ${companyName}${startDate}. ` +
+            "This assignment will end that placement and create a new one. Continue?"
+        )) {
+            return null;
+        }
+
+        const placement = await apiRequest("/placements", {
+            method: "POST",
+            body: {
+                ...body,
+                confirmTransfer: true,
+                expectedActivePlacementId: String(currentPlacement._id)
+            }
+        });
+        return { placement, transferred: true };
+    }
 }
 
 function mapStudentProfile(profile) {
@@ -153,6 +209,122 @@ function mapAttendanceRecord(record) {
     };
 }
 
+async function loadTeacherStudentRoster({ renderDuringLoad = false } = {}) {
+    const teacher = currentUser();
+    if (!teacher || teacher.role !== "coordinator") return false;
+
+    const teacherId = teacher.id;
+    studentRosterStatus = "loading";
+    studentRosterError = "";
+    if (renderDuringLoad) render();
+
+    try {
+        const profiles = await apiRequest("/students");
+        if (!Array.isArray(profiles)) {
+            throw new Error("The students response was not a list.");
+        }
+
+        const students = profiles.map(profile => {
+            if (!profile || typeof profile !== "object" || Array.isArray(profile) || !profile._id) {
+                throw new Error("The students response contained an invalid profile.");
+            }
+            return mapStudentProfile(profile);
+        });
+
+        if (session?.userId !== teacherId) return false;
+        const currentTeacher = currentUser() || teacher;
+        state.users = [
+            currentTeacher,
+            ...students.filter(student => student.id !== currentTeacher.id)
+        ];
+        studentRosterStatus = "loaded";
+        return true;
+    } catch (error) {
+        if (session?.userId !== teacherId) return false;
+        studentRosterStatus = "error";
+        studentRosterError = error.message || "Could not load students.";
+        return false;
+    } finally {
+        if (renderDuringLoad && session?.userId === teacherId) render();
+    }
+}
+
+function mergeStudentProfile(profile, currentStudent) {
+    if (!profile || typeof profile !== "object" || Array.isArray(profile) || !profile._id) {
+        throw new Error("The student profile response was invalid.");
+    }
+
+    const mappedStudent = mapStudentProfile(profile);
+    if (
+        mappedStudent.profileId !== currentStudent.profileId ||
+        mappedStudent.id !== currentStudent.id
+    ) {
+        throw new Error("The server returned a different student profile.");
+    }
+    return { ...currentStudent, ...mappedStudent };
+}
+
+function cacheStudentProfile(student) {
+    state.users = state.users.map(current =>
+        current.id === student.id ? { ...current, ...student } : current
+    );
+    studentProfileDetails = student;
+}
+
+async function loadTeacherStudentProfile(studentId, { renderDuringLoad = false } = {}) {
+    const requestId = ++studentProfileRequestId;
+    studentProfileDetails = null;
+    studentProfileStatus = "loading";
+    studentProfileError = "";
+    if (renderDuringLoad) render();
+
+    try {
+        const student = state.users.find(user => user.id === studentId);
+        if (!student?.profileId) {
+            throw new Error("Student profile is no longer available in the roster.");
+        }
+
+        const profile = await apiRequest(`/students/${encodeURIComponent(student.profileId)}`);
+        if (requestId !== studentProfileRequestId) return false;
+
+        const latestStudent = mergeStudentProfile(profile, student);
+        cacheStudentProfile(latestStudent);
+        studentProfileStatus = "loaded";
+        return true;
+    } catch (error) {
+        if (requestId !== studentProfileRequestId) return false;
+        studentProfileStatus = "error";
+        studentProfileError = error.message || "Could not load this student profile.";
+        return false;
+    } finally {
+        if (
+            requestId === studentProfileRequestId &&
+            activeModal &&
+            pendingStudentId === studentId
+        ) {
+            render();
+        }
+    }
+}
+
+async function saveTeacherStudentProfile(studentId, body) {
+    const student = state.users.find(user => user.id === studentId);
+    if (!student?.profileId) {
+        throw new Error("Student profile is no longer available in the roster.");
+    }
+    if (!student.active) {
+        throw new Error("Inactive student profiles are read-only.");
+    }
+
+    const profile = await apiRequest(`/students/${encodeURIComponent(student.profileId)}`, {
+        method: "PUT",
+        body
+    });
+    const savedStudent = mergeStudentProfile(profile, student);
+    cacheStudentProfile(savedStudent);
+    return savedStudent;
+}
+
 async function loadAttendanceData(user) {
     attendanceByUser = {};
 
@@ -162,18 +334,7 @@ async function loadAttendanceData(user) {
         return;
     }
 
-    const teacher = currentUser() || user;
-    state.users = [teacher];
-    const [profiles, records] = await Promise.all([
-        apiRequest("/students"),
-        apiRequest("/attendance")
-    ]);
-    const students = profiles.map(mapStudentProfile);
-
-    state.users = [teacher, ...students.filter(student => student.id !== teacher.id)];
-    students.forEach(student => {
-        attendanceByUser[student.id] = [];
-    });
+    const records = await apiRequest("/attendance");
 
     records.forEach(record => {
         const linkedUser = record.student?.user;
@@ -186,6 +347,77 @@ async function loadAttendanceData(user) {
         if (!attendanceByUser[id]) attendanceByUser[id] = [];
         attendanceByUser[id].push(mapAttendanceRecord(record));
     });
+}
+
+function resetCompanyPlacementData() {
+    companies = [];
+    placements = [];
+    companiesStatus = "idle";
+    placementsStatus = "idle";
+    companiesError = "";
+    placementsError = "";
+    studentPlacement = null;
+    studentPlacementStatus = "idle";
+    studentPlacementError = "";
+}
+
+async function loadTeacherCompanyPlacementData() {
+    companiesStatus = "loading";
+    placementsStatus = "loading";
+    companiesError = "";
+    placementsError = "";
+
+    const [companyResult, placementResult] = await Promise.allSettled([
+        apiRequest("/companies"),
+        apiRequest("/placements")
+    ]);
+
+    if (companyResult.status === "fulfilled" && Array.isArray(companyResult.value)) {
+        companies = companyResult.value;
+        companiesStatus = "loaded";
+    } else {
+        companies = [];
+        companiesStatus = "error";
+        companiesError = companyResult.status === "rejected"
+            ? companyResult.reason.message
+            : "The companies response was not a list.";
+    }
+
+    if (placementResult.status === "fulfilled" && Array.isArray(placementResult.value)) {
+        placements = placementResult.value;
+        placementsStatus = "loaded";
+    } else {
+        placements = [];
+        placementsStatus = "error";
+        placementsError = placementResult.status === "rejected"
+            ? placementResult.reason.message
+            : "The placements response was not a list.";
+    }
+}
+
+async function loadStudentPlacementData() {
+    studentPlacementStatus = "loading";
+    studentPlacementError = "";
+    try {
+        const result = await apiRequest("/placements/me");
+        if (result !== null && (typeof result !== "object" || Array.isArray(result))) {
+            throw new Error("The placement response had an unexpected format.");
+        }
+        studentPlacement = result;
+        studentPlacementStatus = "loaded";
+    } catch (error) {
+        studentPlacement = null;
+        studentPlacementStatus = "error";
+        studentPlacementError = error.message || "Could not load your placement.";
+    }
+}
+
+async function loadCompanyPlacementData(user) {
+    if (user.role === "coordinator") {
+        await loadTeacherCompanyPlacementData();
+    } else {
+        await loadStudentPlacementData();
+    }
 }
 
 async function loginUser(email, password) {
@@ -274,6 +506,7 @@ function setAuthenticatedUser(apiUser) {
     throw new Error("The backend returned incomplete user information.");
   }
 
+  resetCompanyPlacementData();
   const profile = apiUser.studentProfile || {};
   const appUser = {
     id: String(apiUser.id || apiUser._id),
@@ -289,6 +522,12 @@ function setAuthenticatedUser(apiUser) {
     active: true
   };
   state.users = [appUser];
+  studentRosterStatus = role === "coordinator" ? "loading" : "idle";
+  studentRosterError = "";
+  studentProfileRequestId++;
+  studentProfileDetails = null;
+  studentProfileStatus = "idle";
+  studentProfileError = "";
 
   if (role === "student") {
     studentRecord(appUser.id);
@@ -313,18 +552,24 @@ async function restoreSession() {
   try {
     setAuthenticatedUser(JSON.parse(storedUser));
     const user = setAuthenticatedUser(await getCurrentUser());
+    const studentRosterPromise = user.role === "coordinator"
+      ? loadTeacherStudentRoster({ renderDuringLoad: true })
+      : null;
     try {
       await loadAttendanceData(user);
     } catch (error) {
       attendanceByUser = {};
       toast(`Attendance data could not be loaded: ${error.message}`, true);
     }
+    if (studentRosterPromise) await studentRosterPromise;
+    await loadCompanyPlacementData(user);
     return true;
   } catch (error) {
     sessionStorage.removeItem("token");
     sessionStorage.removeItem("user");
     session = null;
     attendanceByUser = {};
+    resetCompanyPlacementData();
     authError = "Your saved session could not be verified. Please sign in again.";
     return false;
   }
@@ -336,6 +581,7 @@ function doLogout() {
   session = null;
   currentTab = null;
   attendanceByUser = {};
+  resetCompanyPlacementData();
   render();
 }
  
@@ -343,6 +589,7 @@ function doLogout() {
    RENDER: ROOT ROUTER
    ========================================================= */
 function render(){
+  $$(".modal-overlay").forEach(overlay => overlay.remove());
   const app = $("#app");
   if(!session){
     app.innerHTML = renderAuth();
@@ -444,12 +691,17 @@ function bindAuthEvents(){
       const user = setAuthenticatedUser(data.user);
       authRole = user.role === "coordinator" ? "teacher" : "student";
       authError = "";
+      const studentRosterPromise = user.role === "coordinator"
+        ? loadTeacherStudentRoster({ renderDuringLoad: true })
+        : null;
       try {
         await loadAttendanceData(user);
       } catch (error) {
         attendanceByUser = {};
         toast(`Attendance data could not be loaded: ${error.message}`, true);
       }
+      if (studentRosterPromise) await studentRosterPromise;
+      await loadCompanyPlacementData(user);
       render();
       toast(`Welcome back, ${user.fullName.split(" ")[0]}.`);
     } catch (error) {
@@ -486,8 +738,10 @@ function navConfig(role){
     return [
       { group:"Menu", items:[
         {id:"admin-dashboard", label:"Dashboard", icon:"layout-dashboard"},
-        {id:"admin-users", label:"Students", icon:"graduation-cap"},
-        {id:"admin-students", label:"Companies", icon:"building-2"},
+        {id:"admin-users", label:"User Accounts", icon:"users-round"},
+        {id:"admin-students", label:"Student Monitoring", icon:"graduation-cap"},
+        {id:"admin-companies", label:"Companies", icon:"building-2"},
+        {id:"admin-placements", label:"Placements", icon:"briefcase-business"},
         {id:"admin-attendance", label:"Attendance", icon:"calendar-check", badge: pendingDtrCount()},
         {id:"admin-daily-activities", label:"Daily Activities", icon:"clipboard-list"},
         {id:"admin-reports", label:"Reports", icon:"chart-no-axes-combined"},
@@ -530,7 +784,7 @@ function renderShell(user){
         <div class="mark">OJT</div>
         <div>OJT Management System<span>Records Office</span></div>
       </div>
-      <nav>
+      <nav style="flex:1; min-height:0; overflow-y:auto;">
         ${groups.map(g => `
           <div class="nav-group-label">${g.group}</div>
           ${g.items.map(it => `
@@ -541,7 +795,7 @@ function renderShell(user){
             </button>`).join("")}
         `).join("")}
       </nav>
-      <div class="sb-bottom">
+      <div class="sb-bottom" style="flex-shrink:0;">
         <div class="sb-user">
           <div class="av">${esc(initials)}</div>
           <div class="who">
@@ -549,7 +803,7 @@ function renderShell(user){
             <span>${user.role === "coordinator" ? "Teacher" : "Student"}</span>
           </div>
         </div>
-        <button class="btn secondary small" id="logoutBtn" style="width:100%; margin-top:10px; color:#EFEDE6; border-color:rgba(255,255,255,0.25);"><i data-lucide="log-out"></i><span>Logout</span></button>
+        <button class="btn secondary small" id="logoutBtn" type="button" aria-label="Logout" title="Logout" style="display:flex; width:100%; margin-top:10px; color:#EFEDE6; border-color:rgba(255,255,255,0.25);"><i data-lucide="log-out"></i><span>Logout</span></button>
       </div>
     </aside>
     <main class="main">
@@ -562,15 +816,25 @@ function bindShellEvents(user){
   $$(".nav-item").forEach(b => b.addEventListener("click", ()=>{ currentTab = b.dataset.tab; render(); }));
   const logoutBtn = $("#logoutBtn");
   if(logoutBtn) logoutBtn.addEventListener("click", doLogout);
+  const shell = user.role === "coordinator" ? $(".teacher-shell") : $(".student-shell");
+  const syncLogoutButton = () => {
+    if(!logoutBtn || !shell) return;
+    const collapsed = shell.classList.contains("sidebar-collapsed");
+    const label = logoutBtn.querySelector("span");
+    logoutBtn.style.display = "flex";
+    logoutBtn.style.padding = collapsed ? "9px 10px" : "";
+    if(label) label.style.display = collapsed ? "none" : "";
+  };
+  syncLogoutButton();
   if(user.role === "coordinator"){
     const toggle = $("#sidebarToggle");
     if(toggle) toggle.addEventListener("click", ()=>{
-      const shell = $(".teacher-shell");
       if(window.matchMedia("(max-width: 880px)").matches){
         shell?.classList.toggle("mobile-menu-open");
       }else{
         shell?.classList.toggle("sidebar-collapsed");
         toggle.setAttribute("aria-label", shell?.classList.contains("sidebar-collapsed") ? "Expand sidebar" : "Collapse sidebar");
+        syncLogoutButton();
       }
     });
     const mobileToggle = $("#mobileSidebarToggle");
@@ -582,12 +846,12 @@ function bindShellEvents(user){
   if(user.role === "student"){
     const toggle = $("#sidebarToggle");
     if(toggle) toggle.addEventListener("click", ()=>{
-      const shell = $(".student-shell");
       if(window.matchMedia("(max-width: 880px)").matches){
         shell?.classList.toggle("mobile-menu-open");
       }else{
         shell?.classList.toggle("sidebar-collapsed");
         toggle.setAttribute("aria-label", shell?.classList.contains("sidebar-collapsed") ? "Expand sidebar" : "Collapse sidebar");
+        syncLogoutButton();
       }
     });
     const mobileToggle = $("#mobileSidebarToggle");
@@ -678,6 +942,21 @@ function renderStudentDashboard(user){
   const remaining = Math.max(0, req-done);
   const approvedDays = new Set(entries.filter(d=>d.status==="approved").map(d=>d.date)).size;
   const gradeLabel = user.className || user.program || "OJT Student";
+  const company = studentPlacement?.company;
+  const companyName = studentPlacementStatus === "loading"
+    ? "Loading…"
+    : studentPlacementStatus === "error"
+      ? "Unavailable"
+      : studentPlacement
+        ? esc(company?.name || "Company details unavailable")
+        : "Not assigned";
+  const companyDetail = studentPlacementStatus === "error"
+    ? "Could not load placement details"
+    : studentPlacement
+      ? `${company?.isActive === false ? '<span class="pill inactive">Company inactive</span> · ' : ""}Supervisor: ${esc(studentPlacement.supervisor || company?.supervisor || "—")}`
+      : studentPlacementStatus === "loading"
+        ? "Loading placement details"
+        : "Awaiting coordinator placement";
  
   return `
   <div class="student-dashboard">
@@ -699,7 +978,7 @@ function renderStudentDashboard(user){
  
   <div class="student-stat-grid">
     ${studentStatCard("clock-3","blue","OJT Hours",`${done} / ${req}`,`<div class="student-progress"><div style="width:${pct}%"></div></div><span>${pct}% completed · ${remaining} remaining</span>`)}
-    ${studentStatCard("building-2","green","Company",rec.company?esc(rec.company.name):"Not assigned",rec.company?`Supervisor: ${esc(rec.company.supervisor||"—")}`:"Awaiting coordinator placement")}
+    ${studentStatCard("building-2","green","Company",companyName,companyDetail)}
     ${studentStatCard("calendar-check","orange","DTR Status",`${approvedDays} days`,pendingDtr?`${pendingDtr} attendance record${pendingDtr===1?"":"s"} pending`:"No pending attendance records")}
     ${studentStatCard("award","purple","Evaluation",lastFeedback?"Completed":"Pending",lastFeedback?`Score: ${Math.round(lastFeedback.rating*20)} / 100`:"Waiting for coordinator review")}
   </div>
@@ -869,25 +1148,35 @@ function renderStudentRequirements(user){
 }
  
 function renderStudentCompany(user){
-  const rec = studentRecord(user.id);
+  const placement = studentPlacement;
+  const company = placement?.company && typeof placement.company === "object"
+    ? placement.company
+    : null;
+  let content;
+  if (studentPlacementStatus === "loading" || studentPlacementStatus === "idle") {
+    content = `<div class="empty"><b>Loading placement</b>Your placement details are being loaded.</div>`;
+  } else if (studentPlacementStatus === "error") {
+    content = `<div class="empty"><b>Could not load your placement</b>${esc(studentPlacementError || "Please try again.")}<p><button class="btn secondary small" type="button" data-retry-student-placement>Retry</button></p></div>`;
+  } else if (!placement) {
+    content = `<div class="empty"><b>No company assigned yet</b>Your coordinator will place you once your OJT placement is arranged.</div>`;
+  } else {
+    content = `
+      ${company?.isActive === false ? `<p><span class="pill inactive">Company inactive</span></p>` : ""}
+      <dl class="kv">
+        <dt>Company</dt><dd style="font-weight:700;">${esc(company?.name || "Company details unavailable")}</dd>
+        <dt>Address</dt><dd>${esc(company?.address || "—")}</dd>
+        <dt>Supervisor</dt><dd>${esc(placement.supervisor || company?.supervisor || "—")}</dd>
+        <dt>Contact</dt><dd class="mono">${esc(placement.contact || company?.contact || "—")}</dd>
+        <dt>Start date</dt><dd>${fmtDate(placement.startDate)}</dd>
+        <dt>End date</dt><dd>${fmtDate(placement.endDate)}</dd>
+        <dt>Placement status</dt><dd><span class="pill ${esc(placement.status || "inactive")}">${esc(placement.status || "Unknown")}</span></dd>
+      </dl>`;
+  }
   return `
   <div class="topbar"><div><div class="eyebrow">OJT Information</div><h2>My OJT Details</h2>
-    <div class="sub">Set by your OJT coordinator once requirements are cleared.</div></div></div>
+    <div class="sub">Your current placement details, provided by your OJT coordinator.</div></div></div>
   <div class="card" style="max-width:560px;">
-    ${rec.company ? `
-      <dl class="kv">
-        <dt>Company</dt><dd style="font-weight:700;">${esc(rec.company.name)}</dd>
-        <dt>Address</dt><dd>${esc(rec.company.address)}</dd>
-        <dt>Supervisor</dt><dd>${esc(rec.company.supervisor)}</dd>
-        <dt>Contact</dt><dd class="mono">${esc(rec.company.contact)}</dd>
-        <dt>Assigned</dt><dd>${fmtDateTime(rec.company.assignedAt)}</dd>
-      </dl>
-    ` : `
-      <div class="empty">
-        <b>No company assigned yet</b>
-        Complete and submit your requirements — your coordinator will place you once your file is cleared.
-      </div>
-    `}
+    ${content}
   </div>`;
 }
  
@@ -1015,6 +1304,8 @@ function renderAdminTab(user){
   switch(currentTab){
     case "admin-users": return renderAdminUsers(user);
     case "admin-students": return renderAdminStudents(user);
+    case "admin-companies": return renderAdminCompanies(user);
+    case "admin-placements": return renderAdminPlacements(user);
     case "admin-attendance": return renderAdminAttendance(user);
     case "admin-daily-activities": return renderAdminDailyActivities(user);
     case "admin-reports": return renderAdminReports(user);
@@ -1058,7 +1349,9 @@ function renderRecentActivityCards(students){
 
 function renderAdminDashboard(user){
   const students = allStudents();
-  const totalCompanies = new Set(students.map(st => studentRecord(st.id).company?.name).filter(Boolean)).size;
+  const totalCompanies = companiesStatus === "loaded"
+    ? companies.filter(company => company.isActive !== false).length
+    : companiesStatus === "error" ? "Unavailable" : "Loading…";
   const programCounts = new Map();
   students.forEach(student => {
     const program = student.program || "Unspecified";
@@ -1166,24 +1459,48 @@ function renderRecentActivities(students){
 }
  
 function renderStudentsTable(students){
-  if(!students.length) return `<div class="empty"><b>No trainees yet</b>Trainees appear here once they register.</div>`;
+  const loadingState = `<div class="empty" role="status"><b>${studentRosterStatus === "loading" && students.length ? "Refreshing student list" : "Loading students"}</b>Please wait while registered students are loaded.</div>`;
+  const errorState = `<div class="empty" role="alert"><b>Student list unavailable</b>${esc(studentRosterError || "The student roster could not be loaded.")}<br><button class="btn small secondary" type="button" data-retry-students>Retry</button></div>`;
+
+  if(!students.length){
+    if(studentRosterStatus === "loading" || studentRosterStatus === "idle") return loadingState;
+    if(studentRosterStatus === "error") return errorState;
+    return `<div class="empty"><b>No trainees yet</b>Trainees appear here once they register.</div>`;
+  }
+
+  const statusNotice = studentRosterStatus === "loading"
+    ? loadingState
+    : studentRosterStatus === "error"
+      ? errorState
+      : "";
   const req = state.settings.requiredHours;
   return `
+  ${statusNotice}
   <table class="ledger">
     <thead><tr><th>Trainee</th><th>Program</th><th>Company</th><th>Hours</th><th>Progress</th><th></th></tr></thead>
     <tbody>
     ${students.map(st=>{
       const done = totalApprovedHours(st.id);
       const pct = req > 0 ? Math.min(100, Math.round((done/req)*100)) : 0;
-      const rec = studentRecord(st.id);
+      const placement = activePlacementForStudent(st.profileId);
+      const company = placement?.company && typeof placement.company === "object"
+        ? placement.company
+        : null;
+      const companyLabel = placementsStatus === "loading"
+        ? "Loading…"
+        : placementsStatus === "error"
+          ? "Unavailable"
+          : placement
+            ? `${esc(company?.name || "Company details unavailable")}${company?.isActive === false ? ' <span class="pill inactive">Inactive</span>' : ""}`
+            : "Unassigned";
       return `
       <tr>
-        <td><b>${esc(st.fullName)}</b><div class="mono-cell">${esc(st.studentId||"")}</div></td>
+        <td><b>${esc(st.fullName)}</b><div class="mono-cell">${esc(st.studentId||"")} · <span class="pill ${st.active ? "active" : "inactive"}">${st.active ? "Active" : "Inactive"}</span></div></td>
         <td>${esc(st.program||"—")}</td>
-        <td>${rec.company ? esc(rec.company.name) : `<span style="color:var(--muted);">Unassigned</span>`}</td>
+        <td>${companyLabel}</td>
         <td class="mono-cell">${done} / ${req}</td>
         <td style="width:140px;"><div class="progressbar"><div style="width:${pct}%;"></div></div></td>
-        <td><button class="btn small secondary" data-view-student="${st.id}">Manage</button></td>
+        <td><button class="btn small secondary" type="button" data-view-student="${esc(st.id)}">${st.active ? "Manage" : "View"}</button></td>
       </tr>`;
     }).join("")}
     </tbody>
@@ -1215,8 +1532,112 @@ function renderAdminStudents(user){
   const students = allStudents();
   return `
   <div class="topbar"><div><div class="eyebrow">Progress Monitoring</div><h2>Student Monitoring</h2>
-    <div class="sub">Track hours, placement, and manage each trainee's file.</div></div></div>
+    <div class="sub">Track hours, placement, and manage each trainee's file.</div></div>
+    <button class="btn secondary small" type="button" data-refresh-students ${studentRosterStatus === "loading" ? "disabled" : ""}>${studentRosterStatus === "loading" ? "Refreshing…" : "Refresh"}</button>
+  </div>
   <div class="card">${renderStudentsTable(students)}</div>`;
+}
+
+function placementStudentProfileId(placement) {
+  const student = placement?.student;
+  const id = student && typeof student === "object" ? student._id : student;
+  return id ? String(id) : "";
+}
+
+function activePlacementForStudent(profileId) {
+  if (!profileId) return null;
+  return placements.find(placement =>
+    placement.status === "active" &&
+    placementStudentProfileId(placement) === String(profileId)
+  ) || null;
+}
+
+function placementStudentUser(placement) {
+  const profileId = placementStudentProfileId(placement);
+  return allStudents().find(student => student.profileId === profileId) || null;
+}
+
+function placementStudentLabel(placement) {
+  const student = placementStudentUser(placement);
+  const profile = placement?.student && typeof placement.student === "object"
+    ? placement.student
+    : {};
+  return student?.fullName || profile.name || profile.email || "Student";
+}
+
+function companyNameForPlacement(placement) {
+  const company = placement?.company && typeof placement.company === "object"
+    ? placement.company
+    : null;
+  return company?.name || "Company unavailable";
+}
+
+function renderAdminCompanies(){
+  const companyContent = companiesStatus === "loading" || companiesStatus === "idle"
+    ? `<div class="empty"><b>Loading companies</b>The company directory is being loaded.</div>`
+    : companiesStatus === "error"
+      ? `<div class="empty"><b>Could not load companies</b>${esc(companiesError || "Please try again.")}<p><button class="btn secondary small" type="button" data-reload-company-placement>Retry</button></p></div>`
+      : companies.length
+        ? `<div class="table-scroll"><table class="ledger">
+            <thead><tr><th>Company</th><th>Address</th><th>Supervisor</th><th>Contact</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody>${companies.map(company => `
+              <tr class="${company.isActive === false ? "company-inactive" : ""}">
+                <td><b>${esc(company.name)}</b></td>
+                <td>${esc(company.address)}</td>
+                <td>${esc(company.supervisor)}</td>
+                <td>${esc(company.contact)}</td>
+                <td><span class="pill ${company.isActive === false ? "inactive" : "active"}">${company.isActive === false ? "Inactive" : "Active"}</span></td>
+                <td><div class="placement-actions">
+                  ${company.isActive === false ? "" : `<button class="btn small secondary" type="button" data-edit-company="${esc(company._id)}">Edit</button><button class="btn small danger" type="button" data-deactivate-company="${esc(company._id)}">Deactivate</button>`}
+                </div></td>
+              </tr>`).join("")}</tbody>
+          </table></div>`
+        : `<div class="empty"><b>No companies yet</b>Add a company to make it available for student placements.</div>`;
+
+  return `
+  <div class="topbar"><div><div class="eyebrow">Organization Directory</div><h2>Companies</h2>
+    <div class="sub">Create and maintain companies available for OJT placements.</div></div>
+    <div class="placement-actions"><button class="btn gold" type="button" data-add-company>Add Company</button><button class="btn secondary" type="button" data-reload-company-placement>Refresh</button></div>
+  </div>
+  <div class="card">${companyContent}</div>`;
+}
+
+function renderAdminPlacements(){
+  let content;
+  if (placementsStatus === "loading" || placementsStatus === "idle") {
+    content = `<div class="empty"><b>Loading placements</b>Placement history is being loaded.</div>`;
+  } else if (placementsStatus === "error") {
+    content = `<div class="empty"><b>Could not load placements</b>${esc(placementsError || "Please try again.")}<p><button class="btn secondary small" type="button" data-reload-company-placement>Retry</button></p></div>`;
+  } else if (!placements.length) {
+    content = `<div class="empty"><b>No placements yet</b>Placements and transfers will appear here.</div>`;
+  } else {
+    content = `<div class="table-scroll"><table class="ledger">
+      <thead><tr><th>Student</th><th>Student ID</th><th>Company</th><th>Start date</th><th>End date</th><th>Status</th><th></th></tr></thead>
+      <tbody>${placements.map(placement => {
+        const student = placementStudentUser(placement);
+        const company = placement.company && typeof placement.company === "object"
+          ? placement.company
+          : null;
+        const status = placement.status || "unknown";
+        return `<tr>
+          <td><b>${esc(placementStudentLabel(placement))}</b></td>
+          <td class="mono-cell">${esc(student?.studentId || (placement.student && typeof placement.student === "object" ? placement.student.studentId : "") || "—")}</td>
+          <td>${esc(companyNameForPlacement(placement))}${company?.isActive === false ? ' <span class="pill inactive">Inactive</span>' : ""}</td>
+          <td class="mono-cell">${fmtDate(placement.startDate)}</td>
+          <td class="mono-cell">${fmtDate(placement.endDate)}</td>
+          <td><span class="pill ${esc(status)}">${esc(status)}</span></td>
+          <td>${status === "active" && student ? `<button class="btn small secondary" type="button" data-view-student="${esc(student.id)}">Manage</button>` : ""}</td>
+        </tr>`;
+      }).join("")}</tbody>
+    </table></div>`;
+  }
+
+  return `
+  <div class="topbar"><div><div class="eyebrow">Training Assignments</div><h2>Placements</h2>
+    <div class="sub">Review active placements, completed training, and transfer history.</div></div>
+    <button class="btn secondary" type="button" data-reload-company-placement>Refresh</button>
+  </div>
+  <div class="card">${content}</div>`;
 }
  
 function renderAdminAttendance(user){
@@ -1278,7 +1699,9 @@ function renderAdminDailyActivities(user){
 
 function renderAdminReports(user){
   const students = allStudents();
-  const companies = new Set(students.map(st => studentRecord(st.id).company?.name).filter(Boolean)).size;
+  const companyCount = companiesStatus === "loaded"
+    ? companies.filter(company => company.isActive !== false).length
+    : companiesStatus === "error" ? "Unavailable" : "Loading…";
   const approvedHours = students.reduce((total, st) => total + totalApprovedHours(st.id), 0);
   const attendanceRecords = allAttendance().length;
   return `
@@ -1286,7 +1709,7 @@ function renderAdminReports(user){
     <div class="sub">Summary of student placements, attendance, and completed training hours.</div></div></div>
   <div class="grid grid-3">
     <div class="card stat-card"><div class="num">${students.length}</div><div class="label">Total Students</div></div>
-    <div class="card stat-card"><div class="num">${companies}</div><div class="label">Total Companies</div></div>
+    <div class="card stat-card"><div class="num">${companyCount}</div><div class="label">Active Companies</div></div>
     <div class="card stat-card"><div class="num">${approvedHours}</div><div class="label">Approved Hours</div></div>
   </div>
   <div class="card" style="margin-top:18px;">
@@ -1473,7 +1896,7 @@ function modalSubmitRequirement(templateId){
   return () => `
   <div class="modal-overlay" id="modalOverlay">
     <div class="modal">
-      <div class="modal-head"><h3>Submit — ${esc(tmpl.name)}</h3><button data-close-modal>✕</button></div>
+      <div class="modal-head"><h3>Submit — ${esc(tmpl.name)}</h3><button type="button" data-close-modal>✕</button></div>
       <p class="hint" style="margin-top:-6px; margin-bottom:14px;">${esc(tmpl.description)}</p>
       <form id="reqSubmitForm">
         <div class="field"><label>File name</label><input name="fileName" placeholder="e.g. resume_juan.pdf" required></div>
@@ -1488,7 +1911,7 @@ function modalNewDtr(){
   return () => `
   <div class="modal-overlay" id="modalOverlay">
     <div class="modal">
-      <div class="modal-head"><h3>New Time Log Entry</h3><button data-close-modal>✕</button></div>
+      <div class="modal-head"><h3>New Time Log Entry</h3><button type="button" data-close-modal>✕</button></div>
       <form id="dtrForm">
         <div class="field"><label>Date</label><input name="date" type="date" value="${new Date().toISOString().slice(0,10)}" required></div>
         <div class="field-row">
@@ -1503,40 +1926,120 @@ function modalNewDtr(){
 }
  
 function modalManageStudent(studentId){
-  const st = state.users.find(u=>u.id===studentId);
-  const rec = studentRecord(studentId);
+  const listedStudent = state.users.find(u=>u.id===studentId);
+  if(!listedStudent) return () => `<div class="modal-overlay" id="modalOverlay"><div class="modal"><div class="modal-head"><h3>Student profile</h3><button type="button" data-close-modal>✕</button></div><div class="empty">This student is no longer in the roster. Refresh the student list and try again.</div></div></div>`;
+  const profileLoaded = studentProfileStatus === "loaded" &&
+    studentProfileDetails?.profileId === listedStudent.profileId;
+  const st = profileLoaded ? studentProfileDetails : listedStudent;
+  const activePlacement = activePlacementForStudent(st.profileId);
+  const activeCompanies = companies.filter(company => company.isActive !== false);
+  const studentHistory = placements
+    .filter(placement => placementStudentProfileId(placement) === st.profileId)
+    .sort((a, b) => (b.startDate || "").localeCompare(a.startDate || ""));
+  const assignmentDisabled = !st.active ||
+    companiesStatus !== "loaded" ||
+    placementsStatus !== "loaded" ||
+    activeCompanies.length === 0;
+  const assignmentNotice = companiesStatus === "error"
+    ? `Companies could not be loaded: ${esc(companiesError)}`
+    : placementsStatus === "error"
+      ? `Placement history could not be loaded: ${esc(placementsError)}`
+      : companiesStatus === "loading" || placementsStatus === "loading"
+        ? "Loading available companies and placement history…"
+        : activeCompanies.length === 0
+          ? "Add an active company before assigning a placement."
+          : "";
+  const profileContent = !profileLoaded
+    ? studentProfileStatus === "error"
+        ? `<div class="empty" role="alert"><b>Student profile unavailable</b>${esc(studentProfileError)}<br><button class="btn small secondary" type="button" data-retry-student-profile>Retry</button></div>`
+        : `<div class="empty" role="status"><b>Loading latest student profile</b>Please wait while the backend profile is fetched.</div>`
+    : st.active
+        ? `<div class="field"><label>Account email</label><div>${esc(st.email || "Not available")}</div></div>
+          <form id="studentProfileForm">
+            <div class="field-row">
+              <div class="field"><label>Student ID</label><input name="studentId" maxlength="50" value="${esc(st.studentId||"")}" required></div>
+              <div class="field"><label>Program</label><input name="program" maxlength="100" value="${esc(st.program||"")}" required></div>
+            </div>
+            <div class="field-row">
+              <div class="field"><label>Class</label><input name="className" maxlength="100" value="${esc(st.className||"")}"></div>
+              <div class="field"><label>Roll Number</label><input name="rollNo" type="number" min="1" step="1" value="${esc(st.rollNo||"")}"></div>
+            </div>
+            <div class="field"><label>Phone</label><input name="phone" type="tel" maxlength="32" value="${esc(st.phone||"")}"></div>
+            <button class="btn gold" type="submit" style="width:100%;">Save Profile</button>
+          </form>`
+        : `<div class="field"><label>Account email</label><div>${esc(st.email || "Not available")}</div></div>
+          <div class="field-row">
+            <div class="field"><label>Student ID</label><div>${esc(st.studentId || "—")}</div></div>
+            <div class="field"><label>Program</label><div>${esc(st.program || "—")}</div></div>
+          </div>
+          <div class="field-row">
+            <div class="field"><label>Class</label><div>${esc(st.className || "—")}</div></div>
+            <div class="field"><label>Roll Number</label><div>${esc(st.rollNo || "—")}</div></div>
+          </div>
+          <div class="field"><label>Phone</label><div>${esc(st.phone || "—")}</div></div>
+          <div class="empty"><b>Inactive student</b>This profile is view-only. Profile, placement, and evaluation changes are disabled.</div>`;
+  const historyContent = placementsStatus === "error"
+    ? `<div class="empty"><b>Placement history unavailable</b>${esc(placementsError)}</div>`
+    : placementsStatus !== "loaded"
+      ? `<div class="empty">Loading this student's placement history…</div>`
+      : studentHistory.length
+        ? `<div class="table-scroll"><table class="ledger">
+            <thead><tr><th>Company</th><th>Start</th><th>End</th><th>Status</th></tr></thead>
+            <tbody>${studentHistory.map(placement => `
+              <tr><td>${esc(companyNameForPlacement(placement))}</td>
+                <td>${fmtDate(placement.startDate)}</td><td>${fmtDate(placement.endDate)}</td>
+                <td><span class="pill ${esc(placement.status)}">${esc(placement.status)}</span></td></tr>`).join("")}</tbody>
+          </table></div>`
+        : `<div class="empty">No placement history for this student yet.</div>`;
   return () => `
   <div class="modal-overlay" id="modalOverlay">
     <div class="modal" style="max-width:600px;">
-      <div class="modal-head"><h3>${esc(st.fullName)}</h3><button data-close-modal>✕</button></div>
-      <p class="hint" style="margin-top:-8px;">${esc(st.program||"")} · ID ${esc(st.studentId||"—")} · Approved hours: ${totalApprovedHours(studentId)} / ${state.settings.requiredHours}</p>
+      <div class="modal-head"><h3>${esc(st.fullName)}</h3><button type="button" data-close-modal>✕</button></div>
+      ${profileLoaded ? `
+      <p class="hint" style="margin-top:-8px;">${esc(st.program||"")} · ID ${esc(st.studentId||"—")} · <span class="pill ${st.active ? "active" : "inactive"}">${st.active ? "Active" : "Inactive"}</span> · Approved hours: ${totalApprovedHours(studentId)} / ${state.settings.requiredHours}</p>
       <hr class="divider">
       <h3 style="font-size:15px; margin-bottom:10px;">Student Profile</h3>
-      <form id="studentProfileForm">
-        <div class="field-row">
-          <div class="field"><label>Student ID</label><input name="studentId" maxlength="50" value="${esc(st.studentId||"")}" required></div>
-          <div class="field"><label>Program</label><input name="program" maxlength="100" value="${esc(st.program||"")}" required></div>
-        </div>
-        <div class="field-row">
-          <div class="field"><label>Class</label><input name="className" maxlength="100" value="${esc(st.className||"")}"></div>
-          <div class="field"><label>Roll Number</label><input name="rollNo" type="number" min="1" step="1" value="${esc(st.rollNo||"")}"></div>
-        </div>
-        <div class="field"><label>Phone</label><input name="phone" type="tel" maxlength="32" value="${esc(st.phone||"")}"></div>
-        <button class="btn gold" type="submit" style="width:100%;">Save Profile</button>
-      </form>
+      ${profileContent}
       <hr class="divider">
-      <h3 style="font-size:15px; margin-bottom:10px;">Assign / Update Company</h3>
-      <form id="assignCompanyForm">
-        <div class="field"><label>Company Name</label><input name="name" value="${esc(rec.company?.name||"")}" required></div>
-        <div class="field"><label>Address</label><input name="address" value="${esc(rec.company?.address||"")}" required></div>
-        <div class="field-row">
-          <div class="field"><label>Supervisor</label><input name="supervisor" value="${esc(rec.company?.supervisor||"")}" required></div>
-          <div class="field"><label>Contact</label><input name="contact" value="${esc(rec.company?.contact||"")}" required></div>
+      <h3 style="font-size:15px; margin-bottom:10px;">Last Loaded Placement</h3>
+      ${activePlacement ? `
+        <p class="hint">Active at <b>${esc(companyNameForPlacement(activePlacement))}</b> since ${fmtDate(activePlacement.startDate)}. This information may need refreshing; the server verifies the current placement before accepting an assignment.</p>
+        ${st.active ? `
+        <form id="activePlacementForm" data-placement-id="${esc(activePlacement._id)}">
+          <div class="field-row">
+            <div class="field"><label>Supervisor</label><input name="supervisor" maxlength="150" value="${esc(activePlacement.supervisor || "")}" required></div>
+            <div class="field"><label>Contact</label><input name="contact" maxlength="150" value="${esc(activePlacement.contact || "")}" required></div>
+          </div>
+          <button class="btn secondary" type="submit" style="width:100%;">Update Active Placement</button>
+        </form>
+        <div class="placement-actions placement-completion">
+          <div class="field"><label for="placementEndDate">End date</label><input id="placementEndDate" type="date" min="${esc(activePlacement.startDate)}" required></div>
+          <button class="btn danger" type="button" data-complete-placement="${esc(activePlacement._id)}">Complete Placement</button>
         </div>
-        <button class="btn gold" type="submit" style="width:100%;">Save Assignment</button>
+        ` : `<p class="hint">Placement actions are disabled because this student profile is inactive.</p>`}
+      ` : placementsStatus === "loaded" ? `<div class="empty">No active placement. A new assignment will create one.</div>` : `<div class="empty">Current placement status is unavailable until placement history loads.</div>`}
+      <hr class="divider">
+      <h3 style="font-size:15px; margin-bottom:10px;">Assign or Transfer Student</h3>
+      ${st.active ? `
+      <p class="hint">The server checks for a current placement when you submit. If one exists, it will show the latest placement and ask you to confirm before transferring.</p>
+      <form id="assignCompanyForm">
+        <div class="field"><label>Active company</label>
+          <select name="companyId" required ${assignmentDisabled ? "disabled" : ""}>
+            <option value="">Select a company</option>
+            ${activeCompanies.map(company => `<option value="${esc(company._id)}">${esc(company.name)}</option>`).join("")}
+          </select>
+        </div>
+        <div class="field"><label>Placement start date</label><input name="startDate" type="date" required ${assignmentDisabled ? "disabled" : ""}></div>
+        ${assignmentNotice ? `<p class="hint">${assignmentNotice}</p>` : ""}
+        <button class="btn gold" type="submit" style="width:100%;" ${assignmentDisabled ? "disabled" : ""}>Submit Assignment</button>
       </form>
+      ` : `<div class="empty">New placements and transfers are disabled for inactive students.</div>`}
+      <hr class="divider">
+      <h3 style="font-size:15px; margin-bottom:10px;">Placement History</h3>
+      ${historyContent}
       <hr class="divider">
       <h3 style="font-size:15px; margin-bottom:10px;">Post Feedback / Evaluation</h3>
+      ${st.active ? `
       <form id="evalForm">
         <div class="field"><label>Overall Rating</label>
           <select name="rating"><option value="5">★★★★★ Excellent</option><option value="4" selected>★★★★☆ Very Good</option><option value="3">★★★☆☆ Satisfactory</option><option value="2">★★☆☆☆ Needs Improvement</option><option value="1">★☆☆☆☆ Poor</option></select>
@@ -1552,6 +2055,45 @@ function modalManageStudent(studentId){
         </div>
         <button class="btn secondary" type="submit" style="width:100%;">Post Evaluation</button>
       </form>
+      ` : `<div class="empty">Evaluations cannot be changed for inactive students.</div>`}
+      ` : profileContent}
+    </div>
+  </div>`;
+}
+
+function openStudentManagement(studentId){
+  const student = state.users.find(user => user.id === studentId);
+  if(!student){
+    toast("This student is no longer in the roster. Refresh and try again.", true);
+    return false;
+  }
+  pendingStudentId = studentId;
+  studentProfileDetails = null;
+  studentProfileStatus = "loading";
+  studentProfileError = "";
+  openModal(modalManageStudent(studentId));
+  return loadTeacherStudentProfile(studentId);
+}
+
+function modalCompanyForm(companyId){
+  const company = companies.find(item => String(item._id) === String(companyId));
+  const isEditing = Boolean(company);
+  return () => `
+  <div class="modal-overlay" id="modalOverlay">
+    <div class="modal" style="max-width:560px;">
+      <div class="modal-head"><h3>${isEditing ? "Edit Company" : "Add Company"}</h3><button type="button" data-close-modal>✕</button></div>
+      <form id="companyForm">
+        <div class="field"><label>Company name</label><input name="name" maxlength="150" value="${esc(company?.name || "")}" required></div>
+        <div class="field"><label>Address</label><textarea name="address" maxlength="500" rows="3" required>${esc(company?.address || "")}</textarea></div>
+        <div class="field-row">
+          <div class="field"><label>Supervisor</label><input name="supervisor" maxlength="150" value="${esc(company?.supervisor || "")}" required></div>
+          <div class="field"><label>Contact</label><input name="contact" maxlength="150" value="${esc(company?.contact || "")}" required></div>
+        </div>
+        <div class="placement-actions" style="justify-content:flex-end; margin-top:8px;">
+          <button class="btn secondary" type="button" data-close-modal>Cancel</button>
+          <button class="btn gold" type="submit">${isEditing ? "Save Changes" : "Create Company"}</button>
+        </div>
+      </form>
     </div>
   </div>`;
 }
@@ -1559,30 +2101,65 @@ function modalManageStudent(studentId){
 function bindModalEvents(){
   const overlay = $("#modalOverlay");
   overlay.addEventListener("click", e=>{ if(e.target === overlay) closeModal(); });
-  const closeBtn = $("[data-close-modal]");
-  if(closeBtn) closeBtn.addEventListener("click", closeModal);
+  $$("[data-close-modal]", overlay).forEach(closeBtn => closeBtn.addEventListener("click", e=>{
+    e.preventDefault();
+    closeModal();
+  }));
+
+  $$("[data-retry-student-profile]").forEach(button => button.addEventListener("click", ()=>{
+    void loadTeacherStudentProfile(pendingStudentId, { renderDuringLoad: true });
+  }));
+
+  const companyForm = $("#companyForm");
+  if(companyForm) companyForm.addEventListener("submit", async e=>{
+    e.preventDefault();
+    const fd = new FormData(companyForm);
+    const body = {
+      name: fd.get("name"),
+      address: fd.get("address"),
+      supervisor: fd.get("supervisor"),
+      contact: fd.get("contact")
+    };
+    try {
+      await apiRequest(
+        pendingCompanyId
+          ? `/companies/${encodeURIComponent(pendingCompanyId)}`
+          : "/companies",
+        { method: pendingCompanyId ? "PATCH" : "POST", body }
+      );
+      await loadTeacherCompanyPlacementData();
+      closeModal();
+      toast(pendingCompanyId ? "Company updated." : "Company created.");
+      pendingCompanyId = null;
+    } catch (error) {
+      toast(error.message || "Could not save the company.", true);
+    }
+  });
 
   const studentProfileForm = $("#studentProfileForm");
   if(studentProfileForm) studentProfileForm.addEventListener("submit", async e=>{
     e.preventDefault();
     const fd = new FormData(studentProfileForm);
-    const student = state.users.find(u=>u.id===pendingStudentId);
+    const studentId = pendingStudentId;
     try {
-      await apiRequest(`/students/${encodeURIComponent(student.profileId)}`, {
-        method: "PUT",
-        body: {
-          studentId: fd.get("studentId"),
-          program: fd.get("program"),
-          className: fd.get("className"),
-          rollNo: fd.get("rollNo") ? Number(fd.get("rollNo")) : "",
-          phone: fd.get("phone")
-        }
+      await saveTeacherStudentProfile(studentId, {
+        studentId: fd.get("studentId"),
+        program: fd.get("program"),
+        className: fd.get("className"),
+        rollNo: fd.get("rollNo") ? Number(fd.get("rollNo")) : "",
+        phone: fd.get("phone")
       });
-      await loadAttendanceData(currentUser());
-      closeModal();
-      toast("Student profile updated.");
     } catch (error) {
       toast(error.message || "Could not update the student profile.", true);
+      return;
+    }
+
+    closeModal();
+    const refreshed = await loadTeacherStudentRoster({ renderDuringLoad: true });
+    if(refreshed){
+      toast("Student profile saved.");
+    }else{
+      toast(`Student profile was saved, but the roster could not be refreshed: ${studentRosterError}`, true);
     }
   });
  
@@ -1629,14 +2206,118 @@ function bindModalEvents(){
   if(assignForm) assignForm.addEventListener("submit", async e=>{
     e.preventDefault();
     const fd = new FormData(assignForm);
-    const rec = studentRecord(pendingStudentId);
-    rec.company = { name:fd.get("name"), address:fd.get("address"), supervisor:fd.get("supervisor"), contact:fd.get("contact"), assignedAt: Date.now() };
-    await saveState(); closeModal(); toast("Company assignment saved.");
+    const student = state.users.find(user => user.id === pendingStudentId);
+    if (!student?.active) {
+      toast("Inactive student profiles cannot be assigned or transferred.", true);
+      return;
+    }
+    if (!student?.profileId || companiesStatus !== "loaded" || placementsStatus !== "loaded") {
+      toast("Student, company, or placement data is unavailable. Refresh and try again.", true);
+      return;
+    }
+
+    try {
+      const result = await createPlacementWithTransferConfirmation({
+        studentId: student.profileId,
+        companyId: fd.get("companyId"),
+        startDate: fd.get("startDate")
+      });
+      if (!result) return;
+      await loadTeacherCompanyPlacementData();
+      closeModal();
+      toast(result.transferred ? "Student placement transferred." : "Student placement created.");
+    } catch (error) {
+      if (error.code === "PLACEMENT_CHANGED") {
+        await loadTeacherCompanyPlacementData();
+        activeModal = null;
+        currentTab = "admin-placements";
+        render();
+        const current = error.currentPlacement;
+        const currentInfo = current?.company?.name
+          ? ` Latest active placement: ${current.company.name}${current.startDate ? `, started ${fmtDate(current.startDate)}` : ""}.`
+          : "";
+        const refreshInfo = placementsStatus === "error"
+          ? " Latest placement history could not be refreshed; use Refresh before trying again."
+          : " Review the latest placement history before submitting again.";
+        toast(`The placement changed while you were confirming.${currentInfo}${refreshInfo}`, true);
+        return;
+      }
+      toast(error.message || "Could not save the student placement.", true);
+    }
+  });
+
+  const activePlacementForm = $("#activePlacementForm");
+  if(activePlacementForm) activePlacementForm.addEventListener("submit", async e=>{
+    e.preventDefault();
+    const student = state.users.find(user => user.id === pendingStudentId);
+    if (!student?.active) {
+      toast("Inactive student placements are read-only.", true);
+      return;
+    }
+    const fd = new FormData(activePlacementForm);
+    try {
+      await apiRequest(`/placements/${encodeURIComponent(activePlacementForm.dataset.placementId)}`, {
+        method: "PATCH",
+        body: {
+          supervisor: fd.get("supervisor"),
+          contact: fd.get("contact")
+        }
+      });
+      await loadTeacherCompanyPlacementData();
+      render();
+      toast("Active placement updated.");
+    } catch (error) {
+      toast(error.message || "Could not update the active placement.", true);
+    }
+  });
+
+  const completePlacementButton = $("[data-complete-placement]");
+  if(completePlacementButton) completePlacementButton.addEventListener("click", async ()=>{
+    const placementId = completePlacementButton.dataset.completePlacement;
+    const placement = placements.find(item => String(item._id) === String(placementId));
+    const student = state.users.find(user => user.profileId === placementStudentProfileId(placement));
+    if (!student?.active) {
+      toast("Inactive student placements are read-only.", true);
+      return;
+    }
+    const endDate = $("#placementEndDate")?.value;
+    if (!placement || placement.status !== "active") {
+      toast("This placement is no longer active. Refresh the placement history.", true);
+      return;
+    }
+    if (!endDate) {
+      toast("Choose an end date before completing the placement.", true);
+      return;
+    }
+    if (endDate < placement.startDate) {
+      toast("End date cannot be before the placement start date.", true);
+      return;
+    }
+    if (!window.confirm("Complete this active placement? The placement will remain in history and cannot be edited.")) {
+      return;
+    }
+
+    try {
+      await apiRequest(`/placements/${encodeURIComponent(placementId)}`, {
+        method: "PATCH",
+        body: { status: "completed", endDate }
+      });
+      await loadTeacherCompanyPlacementData();
+      render();
+      toast("Placement completed.");
+    } catch (error) {
+      toast(error.message || "Could not complete the placement.", true);
+    }
   });
  
   const evalForm = $("#evalForm");
   if(evalForm) evalForm.addEventListener("submit", async e=>{
     e.preventDefault();
+    const student = state.users.find(user => user.id === pendingStudentId);
+    if (!student?.active) {
+      toast("Evaluations cannot be changed for inactive students.", true);
+      return;
+    }
     const fd = new FormData(evalForm);
     const rec = studentRecord(pendingStudentId);
     const coordinator = currentUser();
@@ -1651,6 +2332,7 @@ function bindModalEvents(){
  
 let pendingTemplateId = null;
 let pendingStudentId = null;
+let pendingCompanyId = null;
  
 /* =========================================================
    TAB-LEVEL EVENT BINDING
@@ -1669,12 +2351,51 @@ function bindTabEvents(user){
     }));
     const newDtrBtn = $("#newDtrBtn");
     if(newDtrBtn) newDtrBtn.addEventListener("click", ()=> openModal(modalNewDtr()));
+    const retryPlacement = $("[data-retry-student-placement]");
+    if(retryPlacement) retryPlacement.addEventListener("click", async ()=>{
+      const request = loadStudentPlacementData();
+      render();
+      await request;
+      render();
+    });
   }
  
   if(user.role === "coordinator"){
+    $$("[data-refresh-students], [data-retry-students]").forEach(button=>button.addEventListener("click", ()=>{
+      void loadTeacherStudentRoster({ renderDuringLoad: true });
+    }));
+    $$("[data-add-company]").forEach(button=>button.addEventListener("click", ()=>{
+      pendingCompanyId = null;
+      openModal(modalCompanyForm(null));
+    }));
+    $$("[data-edit-company]").forEach(button=>button.addEventListener("click", ()=>{
+      pendingCompanyId = button.dataset.editCompany;
+      openModal(modalCompanyForm(pendingCompanyId));
+    }));
+    $$("[data-deactivate-company]").forEach(button=>button.addEventListener("click", async ()=>{
+      const companyId = button.dataset.deactivateCompany;
+      const company = companies.find(item => String(item._id) === String(companyId));
+      if (!company || company.isActive === false) return;
+      if (!window.confirm(`Deactivate ${company.name}? Existing placement history will be preserved, and this company will no longer be available for new placements.`)) {
+        return;
+      }
+      try {
+        await apiRequest(`/companies/${encodeURIComponent(companyId)}`, { method: "DELETE" });
+        await loadTeacherCompanyPlacementData();
+        toast("Company deactivated.");
+        render();
+      } catch (error) {
+        toast(error.message || "Could not deactivate the company.", true);
+      }
+    }));
+    $$("[data-reload-company-placement]").forEach(button=>button.addEventListener("click", async ()=>{
+      const request = loadTeacherCompanyPlacementData();
+      render();
+      await request;
+      render();
+    }));
     $$("[data-view-student]").forEach(b=> b.addEventListener("click", ()=>{
-      pendingStudentId = b.dataset.viewStudent;
-      openModal(modalManageStudent(pendingStudentId));
+      void openStudentManagement(b.dataset.viewStudent);
     }));
     $$("[data-dtr-approve]").forEach(b=> b.addEventListener("click", async ()=>{
       try {
