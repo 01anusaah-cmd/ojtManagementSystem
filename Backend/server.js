@@ -8,6 +8,8 @@ const authRoutes = require("./routes/authRoutes");
 const attendanceRoutes = require("./routes/attendanceRoutes");
 const companyRoutes = require("./routes/companyRoutes");
 const placementRoutes = require("./routes/placementRoutes");
+const requirementRoutes = require("./routes/requirementRoutes");
+const submissionRoutes = require("./routes/submissionRoutes");
 
 const app = express();
 
@@ -27,6 +29,8 @@ app.use("/api/auth", authRoutes);
 app.use("/api/attendance", attendanceRoutes);
 app.use("/api/companies", companyRoutes);
 app.use("/api/placements", placementRoutes);
+app.use("/api/requirements", requirementRoutes);
+app.use("/api/submissions", submissionRoutes);
 
 mongoose
     .connect(process.env.MONGO_URI)

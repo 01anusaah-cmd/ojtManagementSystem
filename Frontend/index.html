@@ -41,6 +41,19 @@ let studentProfileDetails = null;
 let studentProfileStatus = "idle";
 let studentProfileError = "";
 let studentProfileRequestId = 0;
+let studentRequirements = [];
+let studentRequirementsStatus = "idle";
+let studentRequirementsError = "";
+let studentRequirementSubmissions = [];
+let studentRequirementSubmissionsStatus = "idle";
+let studentRequirementSubmissionsError = "";
+let teacherRequirements = [];
+let teacherRequirementsStatus = "idle";
+let teacherRequirementsError = "";
+let teacherRequirementSubmissions = [];
+let teacherRequirementSubmissionsStatus = "idle";
+let teacherRequirementSubmissionsError = "";
+let requirementRequestId = 0;
  
 /* ---------------- Initial empty state ---------------- */
 function seedState(){
@@ -111,9 +124,14 @@ function openModal(fn){ studentProfileRequestId++; activeModal = fn; render(); }
 
 const API_URL = "http://localhost:5500/api";
 
-async function apiRequest(path, { method = "GET", body } = {}) {
+async function apiRequest(path, { method = "GET", body, responseType = "json" } = {}) {
     const token = sessionStorage.getItem("token");
-    const headers = { "Content-Type": "application/json" };
+    const isFormData = typeof FormData !== "undefined" && body instanceof FormData;
+    const headers = {};
+
+    if (!isFormData) {
+        headers["Content-Type"] = "application/json";
+    }
 
     if (token) {
         headers.Authorization = `Bearer ${token}`;
@@ -122,9 +140,21 @@ async function apiRequest(path, { method = "GET", body } = {}) {
     const response = await fetch(`${API_URL}${path}`, {
         method,
         headers,
-        ...(body === undefined ? {} : { body: JSON.stringify(body) })
+        ...(body === undefined ? {} : { body: isFormData ? body : JSON.stringify(body) })
     });
-    const data = await response.json();
+
+    if (response.ok && responseType === "blob") {
+        return response.blob();
+    }
+
+    let data = {};
+    try {
+        data = await response.json();
+    } catch (error) {
+        if (response.ok) {
+            throw new Error("The server returned an invalid response.");
+        }
+    }
 
     if (!response.ok) {
         const error = new Error(data.message || `Request failed (${response.status}).`);
@@ -420,6 +450,148 @@ async function loadCompanyPlacementData(user) {
     }
 }
 
+function resetRequirementData() {
+    requirementRequestId++;
+    studentRequirements = [];
+    studentRequirementsStatus = "idle";
+    studentRequirementsError = "";
+    studentRequirementSubmissions = [];
+    studentRequirementSubmissionsStatus = "idle";
+    studentRequirementSubmissionsError = "";
+    teacherRequirements = [];
+    teacherRequirementsStatus = "idle";
+    teacherRequirementsError = "";
+    teacherRequirementSubmissions = [];
+    teacherRequirementSubmissionsStatus = "idle";
+    teacherRequirementSubmissionsError = "";
+}
+
+async function loadStudentRequirementData({ force = false, renderDuringLoad = false } = {}) {
+    const user = currentUser();
+    if (!user || user.role !== "student") return false;
+    if (!force && studentRequirementsStatus === "loading") return false;
+    if (
+        !force &&
+        studentRequirementsStatus === "loaded" &&
+        studentRequirementSubmissionsStatus === "loaded"
+    ) return true;
+
+    const userId = user.id;
+    const requestId = ++requirementRequestId;
+    studentRequirementsStatus = "loading";
+    studentRequirementsError = "";
+    studentRequirementSubmissionsStatus = "loading";
+    studentRequirementSubmissionsError = "";
+    if (renderDuringLoad && currentTab === "requirements") render();
+
+    const [requirementsResult, submissionsResult] = await Promise.allSettled([
+        apiRequest("/requirements"),
+        apiRequest("/submissions/me")
+    ]);
+
+    if (requestId !== requirementRequestId || currentUser()?.id !== userId) return false;
+
+    if (requirementsResult.status === "fulfilled" && Array.isArray(requirementsResult.value)) {
+        studentRequirements = requirementsResult.value;
+        studentRequirementsStatus = "loaded";
+    } else {
+        studentRequirementsStatus = "error";
+        studentRequirementsError = requirementsResult.status === "rejected"
+            ? requirementsResult.reason.message
+            : "The requirements response was not a list.";
+    }
+
+    if (submissionsResult.status === "fulfilled" && Array.isArray(submissionsResult.value)) {
+        studentRequirementSubmissions = submissionsResult.value;
+        studentRequirementSubmissionsStatus = "loaded";
+    } else {
+        studentRequirementSubmissionsStatus = "error";
+        studentRequirementSubmissionsError = submissionsResult.status === "rejected"
+            ? submissionsResult.reason.message
+            : "The submissions response was not a list.";
+    }
+
+    if (currentUser()?.id === userId && currentTab === "requirements") render();
+    return studentRequirementsStatus === "loaded" &&
+        studentRequirementSubmissionsStatus === "loaded";
+}
+
+async function loadTeacherRequirementData({ force = false, renderDuringLoad = false } = {}) {
+    const user = currentUser();
+    if (!user || user.role !== "coordinator") return false;
+    if (!force && teacherRequirementsStatus === "loading") return false;
+    if (
+        !force &&
+        teacherRequirementsStatus === "loaded" &&
+        teacherRequirementSubmissionsStatus === "loaded"
+    ) return true;
+
+    const userId = user.id;
+    const requestId = ++requirementRequestId;
+    teacherRequirementsStatus = "loading";
+    teacherRequirementsError = "";
+    teacherRequirementSubmissionsStatus = "loading";
+    teacherRequirementSubmissionsError = "";
+    if (renderDuringLoad && currentTab === "admin-requirements") render();
+
+    const [requirementsResult, submissionsResult] = await Promise.allSettled([
+        apiRequest("/requirements"),
+        apiRequest("/submissions")
+    ]);
+
+    if (requestId !== requirementRequestId || currentUser()?.id !== userId) return false;
+
+    if (requirementsResult.status === "fulfilled" && Array.isArray(requirementsResult.value)) {
+        teacherRequirements = requirementsResult.value;
+        teacherRequirementsStatus = "loaded";
+    } else {
+        teacherRequirementsStatus = "error";
+        teacherRequirementsError = requirementsResult.status === "rejected"
+            ? requirementsResult.reason.message
+            : "The requirements response was not a list.";
+    }
+
+    if (submissionsResult.status === "fulfilled" && Array.isArray(submissionsResult.value)) {
+        teacherRequirementSubmissions = submissionsResult.value;
+        teacherRequirementSubmissionsStatus = "loaded";
+    } else {
+        teacherRequirementSubmissionsStatus = "error";
+        teacherRequirementSubmissionsError = submissionsResult.status === "rejected"
+            ? submissionsResult.reason.message
+            : "The submissions response was not a list.";
+    }
+
+    if (currentUser()?.id === userId && currentTab === "admin-requirements") render();
+    return teacherRequirementsStatus === "loaded" &&
+        teacherRequirementSubmissionsStatus === "loaded";
+}
+
+function navigateToTab(tab) {
+    currentTab = tab;
+    render();
+    const user = currentUser();
+    if (tab === "requirements" && user?.role === "student") {
+        void loadStudentRequirementData({ renderDuringLoad: true });
+    } else if (tab === "admin-requirements" && user?.role === "coordinator") {
+        void loadTeacherRequirementData({ renderDuringLoad: true });
+    }
+}
+
+async function downloadRequirementSubmission(submissionId, originalName) {
+    const file = await apiRequest(
+        `/submissions/${encodeURIComponent(submissionId)}/file`,
+        { responseType: "blob" }
+    );
+    const url = URL.createObjectURL(file);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = (originalName || "requirement-document").replace(/[\\/\x00-\x1f\x7f"]/g, "_");
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 async function loginUser(email, password) {
     const response = await fetch(`${API_URL}/auth/login`, {
         method: "POST",
@@ -507,6 +679,7 @@ function setAuthenticatedUser(apiUser) {
   }
 
   resetCompanyPlacementData();
+  resetRequirementData();
   const profile = apiUser.studentProfile || {};
   const appUser = {
     id: String(apiUser.id || apiUser._id),
@@ -582,6 +755,7 @@ function doLogout() {
   currentTab = null;
   attendanceByUser = {};
   resetCompanyPlacementData();
+  resetRequirementData();
   render();
 }
  
@@ -744,6 +918,7 @@ function navConfig(role){
         {id:"admin-placements", label:"Placements", icon:"briefcase-business"},
         {id:"admin-attendance", label:"Attendance", icon:"calendar-check", badge: pendingDtrCount()},
         {id:"admin-daily-activities", label:"Daily Activities", icon:"clipboard-list"},
+        {id:"admin-requirements", label:"Requirements", icon:"folder-check"},
         {id:"admin-reports", label:"Reports", icon:"chart-no-axes-combined"},
         {id:"admin-messages", label:"Messages", icon:"message-square"},
         {id:"admin-profile", label:"Profile", icon:"user-round"},
@@ -813,7 +988,7 @@ function renderShell(user){
 }
  
 function bindShellEvents(user){
-  $$(".nav-item").forEach(b => b.addEventListener("click", ()=>{ currentTab = b.dataset.tab; render(); }));
+  $$(".nav-item").forEach(b => b.addEventListener("click", ()=> navigateToTab(b.dataset.tab)));
   const logoutBtn = $("#logoutBtn");
   if(logoutBtn) logoutBtn.addEventListener("click", doLogout);
   const shell = user.role === "coordinator" ? $(".teacher-shell") : $(".student-shell");
@@ -1119,31 +1294,90 @@ function renderStudentProfile(user){
 }
  
 function renderStudentRequirements(user){
-  const rec = studentRecord(user.id);
-  const templates = state.settings.templates;
+  const latestByRequirement = {};
+  studentRequirementSubmissions.forEach(submission => {
+    const requirementId = String(submission.requirement?._id || submission.requirement);
+    const previous = latestByRequirement[requirementId];
+    if (!previous || Number(submission.attemptNumber) > Number(previous.attemptNumber)) {
+      latestByRequirement[requirementId] = submission;
+    }
+  });
+  const requiredRequirements = studentRequirements.filter(requirement => requirement.isRequired !== false);
+  const approvedCount = requiredRequirements.filter(requirement =>
+    latestByRequirement[String(requirement._id)]?.status === "approved"
+  ).length;
+  const progress = requiredRequirements.length
+    ? Math.round(approvedCount / requiredRequirements.length * 100)
+    : 100;
+
   return `
   <div class="topbar">
     <div><div class="eyebrow">Placement Requirements</div><h2>Requirements</h2>
-      <div class="sub">Submission deadline: ${fmtDate(state.settings.deadlines.requirements)}</div></div>
+      <div class="sub">Upload required OJT documents and track their review status.</div></div>
+    <button class="btn secondary" type="button" data-refresh-student-requirements>Refresh</button>
   </div>
   <div class="card">
-    ${templates.map(t => {
-      const sub = [...rec.requirementSubmissions].reverse().find(r=>r.templateId===t.id);
-      const status = sub ? sub.status : "notsubmitted";
-      const label = {approved:"Approved", pending:"Pending review", rejected:"Rejected — resubmit", notsubmitted:"Not submitted"}[status];
+    ${studentRequirementsStatus === "loading" || studentRequirementsStatus === "idle"
+      ? `<div class="admin-empty" role="status">Loading active requirements…</div>`
+      : studentRequirementsStatus === "error"
+        ? `<div class="empty" role="alert"><b>Requirements could not be loaded</b>${esc(studentRequirementsError)}
+            <button class="btn secondary small" type="button" data-retry-student-requirements>Retry</button></div>`
+        : studentRequirements.length === 0
+          ? `<div class="empty"><b>No active requirements</b>Your teacher has not published any requirements yet.</div>`
+          : ""}
+    ${studentRequirementSubmissionsStatus === "loading"
+      ? `<div class="admin-empty" role="status">Loading your submission statuses…</div>`
+      : studentRequirementSubmissionsStatus === "error"
+        ? `<div class="empty" role="alert"><b>Submission statuses could not be loaded</b>${esc(studentRequirementSubmissionsError)}
+            <button class="btn secondary small" type="button" data-retry-student-requirements>Retry</button></div>`
+        : studentRequirementsStatus === "loaded" &&
+            studentRequirementSubmissionsStatus === "loaded" &&
+            studentRequirements.length > 0
+          ? `<div style="margin:4px 0 16px;">
+              <b>${requiredRequirements.length
+                ? `${approvedCount} of ${requiredRequirements.length} required documents approved`
+                : "No required documents."}</b>
+              <div style="height:8px; margin-top:8px; background:var(--line-soft); border-radius:999px; overflow:hidden;">
+                <div style="height:100%; width:${progress}%; background:var(--gold-deep);"></div>
+              </div>
+            </div>`
+          : ""}
+    ${studentRequirementsStatus === "loaded"
+      ? studentRequirements.map(requirement => {
+      const submissionsAvailable = studentRequirementSubmissionsStatus === "loaded";
+      const submission = submissionsAvailable ? latestByRequirement[String(requirement._id)] : null;
+      const status = submissionsAvailable ? (submission?.status || "notsubmitted") : "unknown";
+      const label = {
+        approved:"Approved",
+        pending:"Pending",
+        rejected:"Rejected — resubmit",
+        notsubmitted:"Not submitted",
+        unknown:"Status unavailable"
+      }[status];
+      const canUpload = submissionsAvailable && (status === "notsubmitted" || status === "rejected");
+      const deadline = requirement.deadline ? fmtDate(String(requirement.deadline).slice(0, 10)) : "";
       return `
       <div class="req-item">
         <div class="info">
-          <b>${esc(t.name)}</b>
-          <p>${esc(t.description)}</p>
-          ${sub ? `<p class="mono" style="color:var(--ink-soft); margin-top:4px;">📎 ${esc(sub.fileName)}${sub.remarks ? " — "+esc(sub.remarks) : ""}</p>` : ""}
+          <b>${esc(requirement.title)} ${requirement.isRequired === false ? '<span class="pill submitted">Optional</span>' : ""}</b>
+          <p>${esc(requirement.description || "No description provided.")}${deadline ? ` · Due ${esc(deadline)}` : ""}</p>
+          ${submission ? `<p class="mono" style="color:var(--ink-soft); margin-top:4px;">Attempt ${esc(submission.attemptNumber)} · ${esc(submission.originalName)}</p>` : ""}
+          ${submission?.feedback ? `<p role="note">Teacher feedback: ${esc(submission.feedback)}</p>` : ""}
         </div>
         <div class="req-actions">
           <span class="pill ${status}">${label}</span>
-          <button class="btn small ${status==='approved'?'secondary':'gold'}" data-submit-req="${t.id}">${sub && status!=='rejected' ? 'Resubmit' : 'Submit'}</button>
+          ${submission ? `<button class="btn small secondary" type="button" data-download-student-submission="${esc(submission._id)}" data-download-name="${esc(submission.originalName)}">Download</button>` : ""}
         </div>
+        ${canUpload ? `<form class="field" data-upload-requirement="${esc(requirement._id)}" style="width:100%; margin:0;">
+          <label>Document (PDF, DOC, DOCX, JPG, or PNG; max 10 MB)</label>
+          <div class="field-row">
+            <input name="file" type="file" accept=".pdf,.doc,.docx,.jpg,.png" required>
+            <button class="btn gold" type="submit">Upload document</button>
+          </div>
+        </form>` : ""}
       </div>`;
-    }).join("")}
+    }).join("")
+      : ""}
   </div>`;
 }
  
@@ -1308,6 +1542,7 @@ function renderAdminTab(user){
     case "admin-placements": return renderAdminPlacements(user);
     case "admin-attendance": return renderAdminAttendance(user);
     case "admin-daily-activities": return renderAdminDailyActivities(user);
+    case "admin-requirements": return renderAdminRequirements(user);
     case "admin-reports": return renderAdminReports(user);
     case "admin-messages": return renderAdminMessages(user);
     case "admin-profile": return renderAdminProfile(user);
@@ -1824,31 +2059,89 @@ function initTeacherDashboard(){
 }
  
 function renderAdminRequirements(user){
-  const rows = [];
-  allStudents().forEach(st => studentRecord(st.id).requirementSubmissions.forEach(r => rows.push({...r, student:st})));
-  rows.sort((a,b)=> (a.status==='pending'?0:1) - (b.status==='pending'?0:1) || b.submittedAt-a.submittedAt);
   return `
   <div class="topbar"><div><div class="eyebrow">Verification</div><h2>Requirements Review</h2>
-    <div class="sub">Approve or reject submitted documents.</div></div></div>
-  <div class="card">
-    ${rows.length ? rows.map(r => {
-      const tmpl = state.settings.templates.find(t=>t.id===r.templateId);
+    <div class="sub">Manage document requirements and review student submissions.</div></div>
+    <button class="btn secondary" type="button" data-refresh-teacher-requirements>Refresh</button></div>
+  <div class="card" style="margin-bottom:18px;">
+    <h3>Create requirement</h3>
+    <form id="requirementCreateForm">
+      <div class="field"><label>Title</label><input name="title" maxlength="150" required></div>
+      <div class="field"><label>Description</label><textarea name="description" rows="2" maxlength="2000"></textarea></div>
+      <div class="field-row">
+        <div class="field"><label>Deadline (optional)</label><input name="deadline" type="date"></div>
+        <label class="field"><span>Required</span><input name="isRequired" type="checkbox" style="width:auto;" checked></label>
+      </div>
+      <button class="btn gold" type="submit">Create requirement</button>
+    </form>
+  </div>
+  <div class="card" style="margin-bottom:18px;">
+    <h3>Requirements</h3>
+    ${teacherRequirementsStatus === "loading" || teacherRequirementsStatus === "idle"
+      ? `<div class="admin-empty" role="status">Loading requirements…</div>`
+      : teacherRequirementsStatus === "error"
+        ? `<div class="empty" role="alert"><b>Requirements could not be loaded</b>${esc(teacherRequirementsError)}
+            <button class="btn secondary small" type="button" data-retry-teacher-requirements>Retry</button></div>`
+        : teacherRequirements.length === 0
+          ? `<div class="empty"><b>No requirements yet</b>Create a requirement above to publish it to students.</div>`
+          : teacherRequirements.map(requirement => {
+      const deadline = requirement.deadline ? String(requirement.deadline).slice(0, 10) : "";
       return `
       <div class="req-item">
         <div class="info">
-          <b>${esc(r.student.fullName)} — ${esc(tmpl? tmpl.name : "Document")}</b>
-          <p class="mono">📎 ${esc(r.fileName)} · submitted ${fmtDateTime(r.submittedAt)}</p>
-          ${r.note ? `<p>${esc(r.note)}</p>` : ""}
+          <span class="pill ${requirement.isActive ? "active" : "inactive"}">${requirement.isActive ? "Active" : "Inactive"}</span>
+        </div>
+        <form class="field" data-edit-requirement="${esc(requirement._id)}" style="width:100%; margin:0;">
+          <label>Title</label><input name="title" maxlength="150" value="${esc(requirement.title)}" required>
+          <label>Description</label><textarea name="description" rows="2" maxlength="2000">${esc(requirement.description || "")}</textarea>
+          <div class="field-row">
+            <div class="field"><label>Deadline (optional)</label><input name="deadline" type="date" value="${esc(deadline)}"></div>
+            <label class="field"><span>Required</span><input name="isRequired" type="checkbox" style="width:auto;" ${requirement.isRequired !== false ? "checked" : ""}></label>
+          </div>
+          <div class="req-actions">
+            <button class="btn small secondary" type="submit">Save changes</button>
+            ${requirement.isActive ? `<button class="btn small danger" type="button" data-deactivate-requirement="${esc(requirement._id)}">Deactivate</button>` : ""}
+          </div>
+        </form>
+      </div>`;
+    }).join("")}
+  </div>
+  <div class="card">
+    <h3>Student submissions</h3>
+    ${teacherRequirementSubmissionsStatus === "loading" || teacherRequirementSubmissionsStatus === "idle"
+      ? `<div class="admin-empty" role="status">Loading student submissions…</div>`
+      : teacherRequirementSubmissionsStatus === "error"
+        ? `<div class="empty" role="alert"><b>Submissions could not be loaded</b>${esc(teacherRequirementSubmissionsError)}
+            <button class="btn secondary small" type="button" data-retry-teacher-requirements>Retry</button></div>`
+        : teacherRequirementSubmissions.length === 0
+          ? `<div class="empty"><b>Nothing submitted yet</b>Student submissions will appear here for review.</div>`
+          : teacherRequirementSubmissions.map(submission => {
+      const studentName = submission.student?.user?.name || "Student";
+      const studentId = submission.student?.studentId;
+      const requirementTitle = submission.requirement?.title || "Requirement";
+      return `
+      <div class="req-item">
+        <div class="info">
+          <b>${esc(studentName)}${studentId ? ` · ${esc(studentId)}` : ""} — ${esc(requirementTitle)}</b>
+          <p class="mono">Attempt ${esc(submission.attemptNumber)} · ${esc(submission.originalName)} · submitted ${fmtDateTime(submission.submittedAt)}</p>
+          <p>${esc(submission.student?.user?.email || "")}</p>
+          ${submission.feedback ? `<p>Feedback: ${esc(submission.feedback)}</p>` : ""}
+          ${submission.reviewedAt ? `<p>Reviewed ${fmtDateTime(submission.reviewedAt)}${submission.reviewedBy?.name ? ` by ${esc(submission.reviewedBy.name)}` : ""}</p>` : ""}
         </div>
         <div class="req-actions">
-          <span class="pill ${r.status}">${r.status}</span>
-          ${r.status==='pending' ? `
-            <button class="btn small gold" data-req-approve="${r.student.id}|${r.id}">Approve</button>
-            <button class="btn small danger" data-req-reject="${r.student.id}|${r.id}">Reject</button>
-          ` : ""}
+          <span class="pill ${esc(submission.status)}">${esc(submission.status)}</span>
+          <button class="btn small secondary" type="button" data-download-teacher-submission="${esc(submission._id)}" data-download-name="${esc(submission.originalName)}">Download</button>
         </div>
+        ${submission.status === "pending" ? `<div style="width:100%;">
+          <div class="field"><label for="feedback-${esc(submission._id)}">Feedback (required when rejecting)</label>
+            <textarea id="feedback-${esc(submission._id)}" data-submission-feedback="${esc(submission._id)}" rows="2" maxlength="2000"></textarea></div>
+          <div class="req-actions">
+            <button class="btn small gold" type="button" data-review-submission="${esc(submission._id)}" data-review-status="approved">Approve</button>
+            <button class="btn small danger" type="button" data-review-submission="${esc(submission._id)}" data-review-status="rejected">Reject</button>
+          </div>
+        </div>` : ""}
       </div>`;
-    }).join("") : `<div class="empty"><b>Nothing submitted yet</b>Requirement submissions will appear here for review.</div>`}
+    }).join("")}
   </div>`;
 }
  
@@ -2341,13 +2634,64 @@ function bindTabEvents(user){
   // quick-nav buttons embedded in cards (data-tab)
   $$("[data-tab]").forEach(b=>{
     if(b.classList.contains("nav-item")) return; // already bound
-    b.addEventListener("click", ()=>{ currentTab = b.dataset.tab; render(); });
+    b.addEventListener("click", ()=> navigateToTab(b.dataset.tab));
   });
  
   if(user.role === "student"){
     $$("[data-submit-req]").forEach(b=> b.addEventListener("click", ()=>{
       pendingTemplateId = b.dataset.submitReq;
       openModal(modalSubmitRequirement(pendingTemplateId));
+    }));
+    $$("[data-refresh-student-requirements], [data-retry-student-requirements]").forEach(button=>{
+      button.addEventListener("click", ()=> {
+        void loadStudentRequirementData({ force: true, renderDuringLoad: true });
+      });
+    });
+    $$("[data-upload-requirement]").forEach(form => form.addEventListener("submit", async event => {
+      event.preventDefault();
+      const file = new FormData(form).get("file");
+      if (!file || !file.name) {
+        toast("Choose a document to upload.", true);
+        return;
+      }
+      if (file.size > 10 * 1024 * 1024) {
+        toast("The maximum document size is 10 MB.", true);
+        return;
+      }
+      const extension = file.name.split(".").pop().toLowerCase();
+      if (!["pdf", "doc", "docx", "jpg", "png"].includes(extension)) {
+        toast("Choose a PDF, DOC, DOCX, JPG, or PNG document.", true);
+        return;
+      }
+
+      try {
+        await apiRequest(
+          `/requirements/${encodeURIComponent(form.dataset.uploadRequirement)}/submissions`,
+          { method: "POST", body: new FormData(form) }
+        );
+        const refreshed = await loadStudentRequirementData({
+          force: true,
+          renderDuringLoad: true
+        });
+        toast(
+          refreshed
+            ? "Document uploaded for review."
+            : "Document uploaded, but the latest requirements or submission status could not be refreshed.",
+          !refreshed
+        );
+      } catch (error) {
+        toast(error.message || "Could not upload the document.", true);
+      }
+    }));
+    $$("[data-download-student-submission]").forEach(button => button.addEventListener("click", async () => {
+      try {
+        await downloadRequirementSubmission(
+          button.dataset.downloadStudentSubmission,
+          button.dataset.downloadName
+        );
+      } catch (error) {
+        toast(error.message || "Could not download the document.", true);
+      }
     }));
     const newDtrBtn = $("#newDtrBtn");
     if(newDtrBtn) newDtrBtn.addEventListener("click", ()=> openModal(modalNewDtr()));
@@ -2361,6 +2705,136 @@ function bindTabEvents(user){
   }
  
   if(user.role === "coordinator"){
+    $$("[data-refresh-teacher-requirements], [data-retry-teacher-requirements]").forEach(button=>{
+      button.addEventListener("click", ()=> {
+        void loadTeacherRequirementData({ force: true, renderDuringLoad: true });
+      });
+    });
+    const requirementCreateForm = $("#requirementCreateForm");
+    if(requirementCreateForm) requirementCreateForm.addEventListener("submit", async event => {
+      event.preventDefault();
+      const formData = new FormData(requirementCreateForm);
+      const body = {
+        title: formData.get("title"),
+        description: formData.get("description"),
+        isRequired: formData.get("isRequired") === "on"
+      };
+      const deadline = formData.get("deadline");
+      if (deadline) body.deadline = deadline;
+
+      try {
+        await apiRequest("/requirements", { method: "POST", body });
+        const refreshed = await loadTeacherRequirementData({
+          force: true,
+          renderDuringLoad: true
+        });
+        toast(
+          refreshed
+            ? "Requirement created."
+            : "Requirement created, but the latest requirements or submissions could not be refreshed.",
+          !refreshed
+        );
+      } catch (error) {
+        toast(error.message || "Could not create the requirement.", true);
+      }
+    });
+    $$("[data-edit-requirement]").forEach(form => form.addEventListener("submit", async event => {
+      event.preventDefault();
+      const formData = new FormData(form);
+      const body = {
+        title: formData.get("title"),
+        description: formData.get("description"),
+        deadline: formData.get("deadline") || null,
+        isRequired: formData.get("isRequired") === "on"
+      };
+
+      try {
+        await apiRequest(`/requirements/${encodeURIComponent(form.dataset.editRequirement)}`, {
+          method: "PATCH",
+          body
+        });
+        const refreshed = await loadTeacherRequirementData({
+          force: true,
+          renderDuringLoad: true
+        });
+        toast(
+          refreshed
+            ? "Requirement updated."
+            : "Requirement updated, but the latest requirements or submissions could not be refreshed.",
+          !refreshed
+        );
+      } catch (error) {
+        toast(error.message || "Could not update the requirement.", true);
+      }
+    }));
+    $$("[data-deactivate-requirement]").forEach(button => button.addEventListener("click", async () => {
+      const requirement = teacherRequirements.find(item =>
+        String(item._id) === String(button.dataset.deactivateRequirement)
+      );
+      if (!requirement || !window.confirm(
+        `Deactivate "${requirement.title}"? Existing submission history will be preserved.`
+      )) return;
+
+      try {
+        await apiRequest(`/requirements/${encodeURIComponent(requirement._id)}`, {
+          method: "PATCH",
+          body: { isActive: false }
+        });
+        const refreshed = await loadTeacherRequirementData({
+          force: true,
+          renderDuringLoad: true
+        });
+        toast(
+          refreshed
+            ? "Requirement deactivated."
+            : "Requirement deactivated, but the latest requirements or submissions could not be refreshed.",
+          !refreshed
+        );
+      } catch (error) {
+        toast(error.message || "Could not deactivate the requirement.", true);
+      }
+    }));
+    $$("[data-review-submission]").forEach(button => button.addEventListener("click", async () => {
+      const submissionId = button.dataset.reviewSubmission;
+      const status = button.dataset.reviewStatus;
+      const feedbackField = $$("[data-submission-feedback]")
+        .find(field => field.dataset.submissionFeedback === submissionId);
+      const feedback = feedbackField?.value.trim() || "";
+      if (status === "rejected" && !feedback) {
+        toast("Add feedback before rejecting a submission.", true);
+        feedbackField?.focus();
+        return;
+      }
+
+      try {
+        await apiRequest(`/submissions/${encodeURIComponent(submissionId)}/review`, {
+          method: "PATCH",
+          body: { status, feedback }
+        });
+        const refreshed = await loadTeacherRequirementData({
+          force: true,
+          renderDuringLoad: true
+        });
+        toast(
+          refreshed
+            ? `Submission ${status}.`
+            : `Submission ${status}, but the latest requirements or submissions could not be refreshed.`,
+          !refreshed
+        );
+      } catch (error) {
+        toast(error.message || "Could not review the submission.", true);
+      }
+    }));
+    $$("[data-download-teacher-submission]").forEach(button => button.addEventListener("click", async () => {
+      try {
+        await downloadRequirementSubmission(
+          button.dataset.downloadTeacherSubmission,
+          button.dataset.downloadName
+        );
+      } catch (error) {
+        toast(error.message || "Could not download the document.", true);
+      }
+    }));
     $$("[data-refresh-students], [data-retry-students]").forEach(button=>button.addEventListener("click", ()=>{
       void loadTeacherStudentRoster({ renderDuringLoad: true });
     }));
